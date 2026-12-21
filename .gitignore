@@ -1,0 +1,9 @@
+config.local.json
+config.local.tmp
+captures/
+recordings/
+.server.pid
+server.log
+__pycache__/
+*.pyc
+.DS_Store

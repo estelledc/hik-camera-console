@@ -1,0 +1,1508 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const IMAGE_SLIDERS = [
+    ["imgBrightness", "imgBrightnessVal", "brightness"],
+    ["imgContrast", "imgContrastVal", "contrast"],
+    ["imgSaturation", "imgSaturationVal", "saturation"],
+    ["imgSharpness", "imgSharpnessVal", "sharpness"],
+    ["imgNoise", "imgNoiseVal", "noise_level"],
+    ["imgExposure", "imgExposureVal", "exposure_level"],
+  ];
+
+  const KEY_MAP = {
+    ArrowUp: [0, 1, 0], KeyW: [0, 1, 0],
+    ArrowDown: [0, -1, 0], KeyS: [0, -1, 0],
+    ArrowLeft: [-1, 0, 0], KeyA: [-1, 0, 0],
+    ArrowRight: [1, 0, 0], KeyD: [1, 0, 0],
+    Equal: [0, 0, 1], NumpadAdd: [0, 0, 1], KeyE: [0, 0, 1],
+    Minus: [0, 0, -1], NumpadSubtract: [0, 0, -1], KeyQ: [0, 0, -1],
+  };
+
+  const state = {
+    mode: "hold", // hold | step
+    speed: 35,
+    moving: false,
+    ptz: { azimuth_deg: 0, elevation_deg: 0, zoom_x: 1 },
+    caps: {
+      pan_min: 0,
+      pan_max: 3600,
+      tilt_min: 0,
+      tilt_max: 900,
+      zoom_min: 10,
+      zoom_max: 40,
+      max_preset_num: 300,
+      special_preset_ids: [],
+    },
+    activeKey: null,
+    activeKeyMode: null,
+    pollTimer: null,
+    pollInFlight: false,
+    reconnectTimer: null,
+    lastAutoReconnect: 0,
+    capsLoaded: false,
+    infoLoaded: false,
+    presetsLoaded: false,
+    configured: true,
+    serverOnline: true,
+    cameraOnline: false,
+    autoSwitchedToSetup: false,
+    box3dMode: false,
+    recording: false,
+    timelapseRunning: false,
+    alertsRunning: false,
+    alertsPollCounter: 0,
+  };
+
+  function toast(msg, kind = "") {
+    const el = document.createElement("div");
+    el.className = "toast" + (kind ? " " + kind : "");
+    el.textContent = msg;
+    $("toastWrap").appendChild(el);
+    setTimeout(() => el.remove(), 3400);
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `请求失败 (${res.status})`);
+    }
+    return data;
+  }
+
+  async function withBusy(btn, fn) {
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await fn();
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function formatUptime(sec) {
+    if (sec == null || Number.isNaN(Number(sec))) return "--";
+    const s = Math.max(0, Math.floor(Number(sec)));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return (d ? `${d}天 ` : "") + `${h}时 ${m}分 ${s % 60}秒`;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function switchTab(target) {
+    document.querySelectorAll(".side-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === target);
+    });
+    document.querySelectorAll(".tab-pane").forEach((p) => {
+      p.classList.toggle("active", p.id === `pane-${target}`);
+    });
+    if (target === "media") {
+      loadMedia();
+    } else if (target !== "ptz" && !state.capsLoaded && state.configured) {
+      loadCapabilitiesOverview();
+    }
+  }
+
+  function renderChips(el, onList, offList) {
+    el.innerHTML = "";
+    (onList || []).forEach((name) => {
+      const c = document.createElement("span");
+      c.className = "cap-chip on";
+      c.textContent = "✓ " + name.replace(/^isSupport/, "");
+      el.appendChild(c);
+    });
+    (offList || []).forEach((name) => {
+      const c = document.createElement("span");
+      c.className = "cap-chip off";
+      c.textContent = "× " + name.replace(/^isSupport/, "");
+      el.appendChild(c);
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Stream & Status UI
+  // ------------------------------------------------------------------
+
+  function refreshMjpegImg() {
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    $("liveImg").src = `/stream.mjpg?t=${Date.now()}`;
+  }
+
+  function scheduleMjpegReconnect(delayMs = 1500) {
+    if (document.hidden || state.reconnectTimer) return;
+    state.reconnectTimer = setTimeout(() => {
+      state.reconnectTimer = null;
+      if (!document.hidden) refreshMjpegImg();
+    }, delayMs);
+  }
+
+  function applyPtzUI(ptz) {
+    if (!ptz) return;
+    state.ptz = ptz;
+    const poseTxt = `P: ${ptz.azimuth_deg.toFixed(1)}°  T: ${ptz.elevation_deg.toFixed(1)}°  Z: ${ptz.zoom_x.toFixed(1)}×`;
+    $("hudPose").textContent = poseTxt;
+    $("infoPose").textContent = `${ptz.azimuth_deg.toFixed(1)}° / ${ptz.elevation_deg.toFixed(1)}° / ${ptz.zoom_x.toFixed(1)}×`;
+    $("zoomReadout").textContent = `${ptz.zoom_x.toFixed(1)}×`;
+    $("metaMove").textContent = ptz.moving ? "转动中" : "静止";
+  }
+
+  function applyWorkerUI(w, ptzError = "", configured = true) {
+    if (!w) return;
+    const pill = $("statusPill");
+    const txt = $("statusText");
+    const overlay = $("streamOverlay");
+    const scanBtn = $("overlayScanBtn");
+    pill.className = "status-pill";
+    scanBtn.classList.add("hidden");
+    if (!configured || w.state === "unconfigured") {
+      pill.classList.add("warn");
+      txt.textContent = "待配置";
+      $("overlayTitle").textContent = "尚未配置摄像头连接信息";
+      $("overlayDetail").textContent = "请在右侧「设备」面板扫描局域网并输入密码保存";
+      scanBtn.classList.remove("hidden");
+      overlay.classList.remove("hidden");
+    } else if (w.state === "streaming") {
+      pill.classList.add(ptzError ? "warn" : "live");
+      txt.textContent = ptzError ? `画面在线 (控制异常)` : `实时 ${w.fps.toFixed(1)} FPS`;
+      overlay.classList.add("hidden");
+      if (!document.hidden && w.viewers === 0 && Date.now() - state.lastAutoReconnect > 5000) {
+        state.lastAutoReconnect = Date.now();
+        refreshMjpegImg();
+      }
+    } else if (w.state === "connecting" || w.state === "reconnecting") {
+      pill.classList.add(ptzError ? "err" : "warn");
+      txt.textContent = ptzError ? "设备不可达" : (w.state === "reconnecting" ? "正在重连" : "连接中");
+      $("overlayTitle").textContent = w.state === "reconnecting"
+        ? "视频流断开，正在自动重连..."
+        : "正在拉取 RTSP 实时画面...";
+      $("overlayDetail").textContent = w.error || ptzError || "建立连接通常需要 2–4 秒";
+      if (ptzError) scanBtn.classList.remove("hidden");
+      overlay.classList.remove("hidden");
+    } else {
+      if (ptzError) {
+        pill.classList.add("err");
+        txt.textContent = "设备不可达";
+        $("overlayTitle").textContent = "摄像头离线或 IP 已变化";
+        $("overlayDetail").textContent = `${ptzError}（可前往「设备」面板扫描局域网）`;
+        scanBtn.classList.remove("hidden");
+      } else {
+        txt.textContent = w.state === "idle" ? "待机" : "异常";
+        if (w.state === "idle") {
+          $("overlayTitle").textContent = "视频流已待机，正在自动重连...";
+          $("overlayDetail").textContent = "若画面未自动恢复，请点击右上角「重连」";
+          if (!document.hidden && Date.now() - state.lastAutoReconnect > 5000) {
+            state.lastAutoReconnect = Date.now();
+            refreshMjpegImg();
+          }
+        } else {
+          $("overlayTitle").textContent = "视频流异常";
+          $("overlayDetail").textContent = w.error || "请点击右上角「重连」";
+        }
+      }
+      overlay.classList.remove("hidden");
+    }
+    $("hudFps").textContent = `${w.fps.toFixed(1)} FPS`;
+    $("metaStream").textContent = w.stream_label || w.stream_id;
+    $("metaFps").textContent = `${w.fps.toFixed(1)} fps`;
+    $("metaAge").textContent = w.last_frame_age_ms != null ? `${w.last_frame_age_ms} ms` : "--";
+    $("metaViewers").textContent = String(w.viewers);
+    const sel = $("streamSelect");
+    if (sel.value !== w.stream_id && [...sel.options].some((o) => o.value === w.stream_id)) {
+      sel.value = w.stream_id;
+    }
+  }
+
+  function fillAbsoluteFromCurrent() {
+    $("absAz").value = state.ptz.azimuth_deg.toFixed(1);
+    $("absEl").value = state.ptz.elevation_deg.toFixed(1);
+    $("absZm").value = state.ptz.zoom_x.toFixed(1);
+  }
+
+  function applyConfigForm(cfg) {
+    if (!cfg) return;
+    state.configured = !!cfg.configured;
+    $("cfgHost").value = cfg.host || "";
+    $("cfgHttpPort").value = String(cfg.http_port || 80);
+    $("cfgRtspPort").value = String(cfg.rtsp_port || 554);
+    $("cfgUser").value = cfg.username || "admin";
+    $("cfgPass").value = "";
+    $("cfgPass").placeholder = cfg.has_password ? "已保存（留空保持不变）" : "请输入摄像头密码";
+    $("cfgChannel").value = String(cfg.channel || 1);
+    $("cfgMac").value = cfg.mac || "";
+    if (!state.configured && !state.autoSwitchedToSetup) {
+      state.autoSwitchedToSetup = true;
+      switchTab("system");
+    }
+  }
+
+  async function loadConfig() {
+    try {
+      const data = await api("/api/config");
+      applyConfigForm(data.config);
+      return data.config;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function discoverCameras() {
+    const box = $("discoverList");
+    box.innerHTML = '<div class="note-inline">正在通过 SADP 组播与 ARP 扫描局域网...</div>';
+    try {
+      const data = await api("/api/discover?timeout=2.2");
+      const devices = data.devices || [];
+      if (!devices.length) {
+        box.innerHTML = '<div class="note-inline">未发现海康设备，请确认摄像头已通电且与本机在同一局域网。</div>';
+        return;
+      }
+      const savedMac = ($("cfgMac").value || "").toLowerCase();
+      box.innerHTML = "";
+      devices.forEach((d) => {
+        const matched = savedMac && d.mac && d.mac.toLowerCase() === savedMac;
+        const row = document.createElement("div");
+        row.className = "discover-item" + (matched ? " matched" : "");
+        row.innerHTML = `
+          <div class="discover-info">
+            <div class="discover-host">${escapeHtml(d.host)}:${escapeHtml(d.http_port || 80)}${matched ? " (原设备)" : ""}</div>
+            <div class="discover-meta">${escapeHtml(d.model || "Hikvision")} · ${escapeHtml(d.mac || "--")} · ${escapeHtml(d.source || "")}</div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary">填入</button>
+        `;
+        row.querySelector("button").addEventListener("click", () => {
+          $("cfgHost").value = d.host || "";
+          $("cfgHttpPort").value = String(d.http_port || 80);
+          if (d.mac) $("cfgMac").value = d.mac;
+          toast(`已填入 ${d.host}，点击「保存配置并立即重连」生效`, "ok");
+        });
+        box.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = "";
+      toast("局域网扫描失败: " + err.message, "err");
+    }
+  }
+
+  async function loadInfo({ silent = false } = {}) {
+    if (!state.configured) return;
+    try {
+      const data = await api("/api/info");
+      state.infoLoaded = true;
+      state.cameraOnline = true;
+      const dev = data.device || {};
+      $("devTitle").textContent = `${dev.model || "海康球机"} 控制台`;
+      $("devSub").textContent = `${data.host} · ${dev.firmwareVersion || ""}`;
+      $("infoModel").textContent = dev.model || "--";
+      $("infoFw").textContent = `${dev.firmwareVersion || ""} ${dev.firmwareReleasedDate || ""}`.trim();
+      $("infoIp").textContent = `${data.host}:${data.http_port}`;
+      $("infoRtsp").textContent = String(data.rtsp_port);
+      if (dev.macAddress && !$("cfgMac").value) {
+        $("cfgMac").value = dev.macAddress.toLowerCase();
+      }
+      if (data.capabilities) {
+        state.caps = data.capabilities;
+        $("absAz").min = String(state.caps.pan_min / 10);
+        $("absAz").max = String(state.caps.pan_max / 10);
+        $("absEl").min = String(state.caps.tilt_min / 10);
+        $("absEl").max = String(state.caps.tilt_max / 10);
+        $("absZm").min = String(state.caps.zoom_min / 10);
+        $("absZm").max = String(state.caps.zoom_max / 10);
+        $("presetIdInput").max = String(state.caps.max_preset_num || 300);
+      }
+      if (Array.isArray(data.streams) && data.streams.length) {
+        const sel = $("streamSelect");
+        const cur = sel.value;
+        sel.innerHTML = "";
+        data.streams.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s.id;
+          opt.textContent = `${s.label} (${s.id})`;
+          sel.appendChild(opt);
+        });
+        if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+        const sbox = $("sysStreamsBox");
+        if (sbox) {
+          sbox.innerHTML = data.streams
+            .map((s) =>
+              `<div class="mono-line"><b>${escapeHtml(s.id)}</b> ${escapeHtml(s.width)}×${escapeHtml(s.height)} ${escapeHtml(s.codec)} · ${s.max_fps}fps · ${escapeHtml(s.bitrate_kbps)}kbps</div>`
+            )
+            .join("");
+        }
+      }
+      applyPtzUI(data.ptz);
+      fillAbsoluteFromCurrent();
+      applyWorkerUI(data.stream_worker, "", true);
+    } catch (err) {
+      state.cameraOnline = false;
+      if (!silent) toast("读取设备信息失败: " + err.message, "err");
+      $("statusPill").className = "status-pill err";
+      $("statusText").textContent = "设备不可达";
+    }
+  }
+
+  function schedulePoll(delayMs = 1000) {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (document.hidden) return;
+    state.pollTimer = setTimeout(pollStatus, delayMs);
+  }
+
+  async function pollStatus() {
+    if (state.pollInFlight) return;
+    state.pollInFlight = true;
+    let nextDelay = 1000;
+    try {
+      const data = await api("/api/status");
+      const wasServerDown = !state.serverOnline;
+      state.serverOnline = true;
+      state.configured = data.configured !== false;
+      if (!state.configured && !state.autoSwitchedToSetup) {
+        state.autoSwitchedToSetup = true;
+        switchTab("system");
+      }
+      if (data.ptz) {
+        applyPtzUI(data.ptz);
+        const wasOffline = !state.cameraOnline;
+        state.cameraOnline = true;
+        if (wasOffline || !state.infoLoaded) {
+          loadInfo({ silent: true });
+        }
+        if (wasOffline || !state.presetsLoaded) {
+          loadPresets({ silent: true });
+        }
+      } else {
+        state.cameraOnline = false;
+        nextDelay = 2500;
+      }
+      applyWorkerUI(data.stream_worker, data.ptz_error || "", state.configured);
+      applyRecorderUI(data.recorder);
+      applyTimelapseUI(data.timelapse);
+      if (state.alertsRunning) {
+        state.alertsPollCounter = (state.alertsPollCounter + 1) % 3;
+        if (state.alertsPollCounter === 0) loadAlerts({ silent: true });
+      }
+      if (wasServerDown && state.configured) {
+        refreshMjpegImg();
+      }
+      $("hudTime").textContent = data.server_time || "--:--:--";
+    } catch (_) {
+      state.serverOnline = false;
+      state.cameraOnline = false;
+      nextDelay = 2500;
+      $("statusPill").className = "status-pill err";
+      $("statusText").textContent = "本地服务断开";
+    } finally {
+      state.pollInFlight = false;
+      schedulePoll(nextDelay);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Presets & PTZ
+  // ------------------------------------------------------------------
+
+  async function loadPresets({ silent = false } = {}) {
+    if (!state.configured) return;
+    try {
+      const data = await api("/api/presets");
+      state.presetsLoaded = true;
+      const userBox = $("userPresetsList");
+      const specBox = $("specialPresetsList");
+      const users = data.user_presets || [];
+      const specials = data.special_presets || [];
+
+      if (!users.length) {
+        userBox.innerHTML = '<div class="empty-note">暂无自定义预置位，调整好视角后在上方输入编号和名称即可保存。</div>';
+      } else {
+        userBox.innerHTML = "";
+        users.forEach((p) => {
+          const row = document.createElement("div");
+          row.className = "preset-item";
+          row.innerHTML = `
+            <div class="preset-info">
+              <div class="preset-name">#${p.id} ${escapeHtml(p.name)}</div>
+              <div class="preset-sub">${p.azimuth_deg.toFixed(1)}° / ${p.elevation_deg.toFixed(1)}° / ${p.zoom_x.toFixed(1)}×</div>
+            </div>
+            <div class="preset-actions">
+              <button class="btn btn-sm btn-primary" data-go="${p.id}">调用</button>
+              <button class="btn btn-sm btn-danger" data-del="${p.id}">删</button>
+            </div>
+          `;
+          row.querySelector("[data-go]").addEventListener("click", () => gotoPreset(p.id, p.name));
+          row.querySelector("[data-del]").addEventListener("click", () => deletePreset(p.id, p.name));
+          userBox.appendChild(row);
+        });
+      }
+
+      $("specialSummary").textContent = `设备内置指令预置位（${specials.length} 个，禁止覆盖）`;
+      specBox.innerHTML = "";
+      specials.forEach((p) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip-btn" + (p.dangerous ? " danger" : "");
+        b.textContent = `${p.id} · ${p.name}`;
+        b.addEventListener("click", () => {
+          if (p.dangerous && !confirm(`确定要执行「${p.id} · ${p.name}」吗？这会导致摄像头重启！`)) return;
+          gotoPreset(p.id, p.name);
+        });
+        specBox.appendChild(b);
+      });
+    } catch (err) {
+      if (!silent) toast("加载预置位失败: " + err.message, "err");
+    }
+  }
+
+  async function gotoPreset(id, name) {
+    try {
+      await api("/api/ptz/preset/goto", { method: "POST", body: JSON.stringify({ id }) });
+      toast(`已调用预置位 #${id} ${name || ""}`, "ok");
+    } catch (err) {
+      toast("调用预置位失败: " + err.message, "err");
+    }
+  }
+
+  async function deletePreset(id, name) {
+    if (!confirm(`确定删除预置位 #${id}「${name}」吗？`)) return;
+    try {
+      await api(`/api/ptz/preset/${id}`, { method: "DELETE" });
+      toast(`已删除预置位 #${id}`, "ok");
+      loadPresets();
+    } catch (err) {
+      toast("删除预置位失败: " + err.message, "err");
+    }
+  }
+
+  async function sendMove(panDir, tiltDir, zoomDir, durationMs = null) {
+    const pan = panDir * state.speed;
+    const tilt = tiltDir * state.speed;
+    const zoom = zoomDir * state.speed;
+    if (pan === 0 && tilt === 0 && zoom === 0) return stopMove();
+    state.moving = true;
+    try {
+      await api("/api/ptz/continuous", {
+        method: "POST",
+        body: JSON.stringify(durationMs ? { pan, tilt, zoom, duration_ms: durationMs } : { pan, tilt, zoom }),
+      });
+      if (durationMs) state.moving = false;
+    } catch (err) {
+      state.moving = false;
+      toast("云台控制失败: " + err.message, "err");
+    }
+  }
+
+  async function stopMove() {
+    state.moving = false;
+    document.querySelectorAll(".ptz-btn.active, .zoom-btn.active").forEach((el) => el.classList.remove("active"));
+    try {
+      await api("/api/ptz/stop", { method: "POST", body: "{}" });
+    } catch (_) {}
+  }
+
+  function bindHoldButton(btn, panDir, tiltDir, zoomDir) {
+    const onDown = (e) => {
+      e.preventDefault();
+      btn.setPointerCapture?.(e.pointerId);
+      btn.classList.add("active");
+      if (state.mode === "step") {
+        sendMove(panDir, tiltDir, zoomDir, 350);
+        setTimeout(() => btn.classList.remove("active"), 360);
+      } else {
+        sendMove(panDir, tiltDir, zoomDir);
+      }
+    };
+    const onUp = () => {
+      if (state.mode === "hold" && btn.classList.contains("active")) {
+        btn.classList.remove("active");
+        stopMove();
+      }
+    };
+    btn.addEventListener("pointerdown", onDown);
+    btn.addEventListener("pointerup", onUp);
+    btn.addEventListener("pointercancel", onUp);
+    btn.addEventListener("lostpointercapture", onUp);
+  }
+
+  async function saveSnapshot() {
+    try {
+      const res = await api("/api/snapshot/save", { method: "POST", body: "{}" });
+      toast(`已保存抓拍: captures/${res.filename} (${Math.round(res.bytes / 1024)} KB)`, "ok");
+    } catch (err) {
+      toast("抓拍失败: " + err.message, "err");
+    }
+  }
+
+  function toggleFullscreen() {
+    const vp = $("viewport");
+    if (!document.fullscreenElement) {
+      vp.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Official Capabilities Panels
+  // ------------------------------------------------------------------
+
+  function applyImageFields(img) {
+    if (!img || img.error) return;
+    $("imgIrcut").value = img.ircut_type || "day";
+    $("imgWb").value = img.white_balance || "auto";
+    $("imgFocus").value = img.focus_style || "SEMIAUTOMATIC";
+    $("imgWdr").value = img.wdr_mode || "close";
+    IMAGE_SLIDERS.forEach(([inpId, valId, key]) => {
+      const v = img[key];
+      if (v != null) {
+        $(inpId).value = String(v);
+        $(valId).textContent = String(v);
+      }
+    });
+    $("imgFlip").checked = !!img.flip_enabled;
+    $("imgHlc").checked = !!img.hlc_enabled;
+    $("roIrLight").textContent = img.ir_light_mode || "--";
+    $("roDehaze").textContent = img.dehaze_mode || "--";
+    $("roEis").textContent = img.eis_enabled ? "开" : "关";
+    $("roFreq").textContent = img.power_line_freq || "--";
+    $("roBlc").textContent = img.blc_enabled ? "开" : "关";
+  }
+
+  function applyOverlayFields(ov, ev) {
+    if (ov) {
+      $("ovDateTime").checked = !!ov.date_time_enabled;
+      $("ovWeek").checked = !!ov.display_week;
+      $("ovChannelName").checked = !!ov.channel_name_enabled;
+      $("ovPrivacy").checked = !!ov.privacy_mask_enabled;
+    }
+    if (ev) {
+      $("evMotion").checked = !!ev.motion_enabled;
+      if (ev.tamper_enabled !== undefined) {
+        $("roTamper").textContent = ev.tamper_enabled ? "开" : "关（需区域）";
+      }
+    }
+  }
+
+  function applyParkFields(pk) {
+    const data = pk || {};
+    $("parkEnabled").checked = !!data.enabled;
+    $("parkTime").value = String(data.parktime ?? 5);
+    $("parkPresetNum").value = String(data.action_num ?? 32);
+    $("parkBadge").textContent = data.enabled ? "已开启" : "已关闭";
+  }
+
+  function applyRecorderUI(rec) {
+    if (!rec) return;
+    state.recording = !!rec.recording;
+    const topBtn = $("recordBtn");
+    const mediaBtn = $("mediaRecBtn");
+    const badge = $("recBadge");
+    const detail = $("recDetail");
+    if (state.recording) {
+      const dur = formatDuration(rec.duration_sec);
+      topBtn.classList.add("recording");
+      topBtn.textContent = `■ ${dur}`;
+      mediaBtn.classList.add("btn-danger");
+      mediaBtn.classList.remove("btn-primary");
+      mediaBtn.textContent = `停止录像 (${dur})`;
+      badge.textContent = "录像中";
+      detail.textContent = `正在录制 ${rec.filename} · ${formatBytes(rec.bytes)} (码流 ${rec.stream_id})`;
+    } else {
+      topBtn.classList.remove("recording");
+      topBtn.textContent = "● 录像";
+      mediaBtn.classList.remove("btn-danger");
+      mediaBtn.classList.add("btn-primary");
+      mediaBtn.textContent = "开始录像";
+      badge.textContent = "未录像";
+      detail.textContent = rec.error
+        ? `上次录像异常: ${rec.error}`
+        : "采用 -c:v copy 分片 MP4 写入 recordings/，断电不损坏文件。";
+    }
+  }
+
+  function applyTimelapseUI(tl) {
+    if (!tl) return;
+    state.timelapseRunning = !!tl.running;
+    const btn = $("tlToggleBtn");
+    const badge = $("tlBadge");
+    const detail = $("tlDetail");
+    if (state.timelapseRunning) {
+      btn.classList.add("btn-danger");
+      btn.classList.remove("btn-primary");
+      btn.textContent = "停止定时抓拍";
+      badge.textContent = `已拍 ${tl.count} 张`;
+      detail.textContent = `每 ${tl.interval_sec} 秒自动抓拍 · 最近: ${tl.last_capture_time || "等待首次"} (${tl.last_filename || "--"})`;
+    } else {
+      btn.classList.remove("btn-danger");
+      btn.classList.add("btn-primary");
+      btn.textContent = "开始定时抓拍";
+      badge.textContent = "未运行";
+      detail.textContent = tl.error
+        ? `定时抓拍异常: ${tl.error}`
+        : "自动将高清抓拍写入 captures/。";
+    }
+  }
+
+  function renderPatrols(patrols) {
+    const box = $("patrolList");
+    const list = patrols || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="empty-note">暂无已配置的巡航路径。</div>';
+      return;
+    }
+    box.innerHTML = "";
+    list.forEach((p) => {
+      const seqTxt = (p.sequences || [])
+        .map((s) => `#${s.preset_id}(${s.delay}s)`)
+        .join(" → ") || "空路径";
+      const row = document.createElement("div");
+      row.className = "preset-item";
+      row.innerHTML = `
+        <div class="preset-info">
+          <div class="preset-name">#${p.id} ${escapeHtml(p.name || "")}</div>
+          <div class="preset-sub">${escapeHtml(seqTxt)}</div>
+        </div>
+        <div class="preset-actions">
+          <button class="btn btn-sm" data-edit="${p.id}">编</button>
+          <button class="btn btn-sm btn-primary" data-start="${p.id}">启动</button>
+          <button class="btn btn-sm" data-stop="${p.id}">停</button>
+          <button class="btn btn-sm btn-danger" data-del="${p.id}">删</button>
+        </div>
+      `;
+      row.querySelector("[data-edit]").addEventListener("click", () => {
+        $("patrolIdInput").value = String(p.id);
+        $("patrolNameInput").value = p.name || "";
+        const seqs = p.sequences || [];
+        $("patrolPresetsInput").value = seqs.map((s) => s.preset_id).join(",");
+        if (seqs.length) {
+          $("patrolSpeedInput").value = String(seqs[0].speed ?? 15);
+          $("patrolDelayInput").value = String(seqs[0].delay ?? 15);
+        }
+        toast(`已回填巡航 #${p.id} 到上方表单`, "");
+      });
+      row.querySelector("[data-start]").addEventListener("click", async () => {
+        try {
+          await api("/api/ptz/patrol/start", { method: "POST", body: JSON.stringify({ id: p.id }) });
+          toast(`已启动巡航 #${p.id}`, "ok");
+        } catch (err) {
+          toast("启动巡航失败: " + err.message, "err");
+        }
+      });
+      row.querySelector("[data-stop]").addEventListener("click", async () => {
+        try {
+          await api("/api/ptz/patrol/stop", { method: "POST", body: JSON.stringify({ id: p.id }) });
+          toast(`已停止巡航 #${p.id}`, "ok");
+        } catch (err) {
+          toast("停止巡航失败: " + err.message, "err");
+        }
+      });
+      row.querySelector("[data-del]").addEventListener("click", async () => {
+        if (!confirm(`确定删除巡航路径 #${p.id} 吗？`)) return;
+        try {
+          await api(`/api/ptz/patrol/${p.id}`, { method: "DELETE" });
+          toast(`已删除巡航 #${p.id}`, "ok");
+          loadPatrols();
+        } catch (err) {
+          toast("删除巡航失败: " + err.message, "err");
+        }
+      });
+      box.appendChild(row);
+    });
+  }
+
+  async function loadPatrols() {
+    try {
+      const data = await api("/api/patrols");
+      renderPatrols(data.patrols);
+    } catch (err) {
+      toast("加载巡航路径失败: " + err.message, "err");
+    }
+  }
+
+  function openMediaModal(title, type, url) {
+    $("mediaModalTitle").textContent = title;
+    const body = $("mediaModalBody");
+    body.innerHTML = "";
+    if (type === "video") {
+      const v = document.createElement("video");
+      v.src = url;
+      v.controls = true;
+      v.autoplay = true;
+      body.appendChild(v);
+    } else {
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = title;
+      body.appendChild(img);
+    }
+    $("mediaModal").classList.remove("hidden");
+  }
+
+  function closeMediaModal() {
+    $("mediaModal").classList.add("hidden");
+    $("mediaModalBody").innerHTML = "";
+  }
+
+  function renderMediaList(boxId, items, kind) {
+    const box = $(boxId);
+    if (!items || !items.length) {
+      box.innerHTML = `<div class="empty-note">${kind === "recordings" ? "暂无本地录像。" : "暂无本地抓拍。"}</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    items.forEach((f) => {
+      const encoded = encodeURIComponent(f.name);
+      const url = `/media/${kind}/${encoded}`;
+      const row = document.createElement("div");
+      row.className = "preset-item";
+      row.innerHTML = `
+        <div class="preset-info">
+          <div class="preset-name">${escapeHtml(f.name)}</div>
+          <div class="preset-sub">${escapeHtml(f.mtime)} · ${formatBytes(f.bytes)}</div>
+        </div>
+        <div class="preset-actions">
+          <button class="btn btn-sm btn-primary" data-play="1">${kind === "recordings" ? "播放" : "预览"}</button>
+          <a class="btn btn-sm" href="${url}?download=1" download="${escapeHtml(f.name)}">下</a>
+          <button class="btn btn-sm btn-danger" data-del="1">删</button>
+        </div>
+      `;
+      row.querySelector("[data-play]").addEventListener("click", () => {
+        openMediaModal(f.name, kind === "recordings" ? "video" : "image", url);
+      });
+      row.querySelector("[data-del]").addEventListener("click", async () => {
+        if (!confirm(`确定删除文件「${f.name}」吗？`)) return;
+        try {
+          await api(`/api/media/${kind}/${encoded}`, { method: "DELETE" });
+          toast(`已删除 ${f.name}`, "ok");
+          loadMedia();
+        } catch (err) {
+          toast("删除失败: " + err.message, "err");
+        }
+      });
+      box.appendChild(row);
+    });
+  }
+
+  async function loadMedia() {
+    try {
+      const data = await api("/api/media");
+      applyRecorderUI(data.recorder);
+      applyTimelapseUI(data.timelapse);
+      $("diskInfoLine").textContent = `磁盘剩余：${formatBytes(data.disk_free_bytes)}`;
+      $("recordingsTitle").textContent = `录像文件 (${(data.recordings || []).length} · ${formatBytes(data.recordings_bytes)})`;
+      $("capturesTitle").textContent = `抓拍图片 (${(data.captures || []).length} · ${formatBytes(data.captures_bytes)})`;
+      renderMediaList("recordingsList", data.recordings, "recordings");
+      renderMediaList("capturesList", data.captures, "captures");
+    } catch (err) {
+      toast("加载媒体列表失败: " + err.message, "err");
+    }
+  }
+
+  function applyAlertsUI(al) {
+    if (!al) return;
+    state.alertsRunning = !!al.running;
+    const btn = $("alertToggleBtn");
+    const status = $("alertStatusText");
+    if (al.running) {
+      btn.textContent = "停止监听";
+      btn.classList.add("btn-danger");
+      status.textContent = al.connected
+        ? "监听中（已连接事件流）"
+        : (al.error ? `重连中: ${al.error}` : "正在连接事件流...");
+    } else {
+      btn.textContent = "开启监听";
+      btn.classList.remove("btn-danger");
+      status.textContent = "未开启";
+    }
+    const box = $("alertEventsList");
+    const evs = al.events || [];
+    if (!evs.length) {
+      box.innerHTML = '<div class="empty-note">暂无告警事件记录。</div>';
+      return;
+    }
+    box.innerHTML = evs
+      .slice(0, 15)
+      .map(
+        (ev) =>
+          `<div class="mono-line"><b>${escapeHtml(ev.time)}</b> [${escapeHtml(ev.type)}] ${escapeHtml(ev.description)}</div>`
+      )
+      .join("");
+  }
+
+  async function loadAlerts({ silent = false } = {}) {
+    try {
+      const res = await api("/api/alerts");
+      applyAlertsUI(res.alerts);
+    } catch (err) {
+      if (!silent) toast("读取告警状态失败: " + err.message, "err");
+    }
+  }
+
+  async function toggleRecording() {
+    try {
+      if (state.recording) {
+        const res = await api("/api/record/stop", { method: "POST", body: "{}" });
+        applyRecorderUI(res.recorder);
+        toast(`录像已保存: recordings/${res.recorder.last_filename || ""}`, "ok");
+        loadMedia();
+      } else {
+        const sid = $("streamSelect").value || "101";
+        const seg = Number($("recSegmentSelect").value || 0);
+        const res = await api("/api/record/start", {
+          method: "POST",
+          body: JSON.stringify({ stream_id: sid, segment_sec: seg }),
+        });
+        applyRecorderUI(res.recorder);
+        toast(`开始无损录像: ${res.recorder.filename}`, "ok");
+      }
+    } catch (err) {
+      toast("录像操作失败: " + err.message, "err");
+    }
+  }
+
+  function applyAudioFields(aud) {
+    const data = aud || {};
+    $("audEnabledChk").checked = !!data.audio_enabled;
+    const tw = data.two_way || {};
+    $("audTwoWayChk").checked = !!tw.enabled;
+    if (tw.speaker_volume != null) {
+      $("audVolRange").value = String(tw.speaker_volume);
+      $("audVolVal").textContent = String(tw.speaker_volume);
+    }
+    $("audCodec").textContent = tw.codec ? `${tw.codec} / ${tw.input_type || ""}` : "--";
+  }
+
+  async function loadCapabilitiesOverview() {
+    try {
+      const data = await api("/api/capabilities/overview");
+      state.capsLoaded = true;
+      applyImageFields(data.image);
+      applyOverlayFields(data.overlays, data.events);
+
+      const pa = data.ptz_advanced || {};
+      $("advMaxPreset").textContent = String(pa.max_preset_num ?? 300);
+      $("advPatrols").textContent = `${(pa.patrols || []).length} / ${pa.max_patrol_num ?? 8}`;
+      $("advPatterns").textContent = pa.max_pattern_num > 0 ? String(pa.max_pattern_num) : "不支持 (0)";
+      $("adv3d").textContent = pa.support_3d_pos ? "支持" : "不支持";
+      $("advLimits").textContent = pa.support_limits ? "支持" : "不支持";
+      applyParkFields(pa.parkaction);
+      renderPatrols(pa.patrols);
+
+      applyAudioFields(data.audio);
+
+      const ev = data.events || {};
+      $("smartLineChk").checked = !!ev.line_enabled;
+      $("smartFieldChk").checked = !!ev.field_enabled;
+      renderChips($("smartCapsBox"), ev.smart_supported, ev.smart_unsupported);
+      renderChips($("eventCapsBox"), ev.event_supported, ev.event_unsupported);
+
+      const sys = data.system || {};
+      $("sysCpu").textContent = sys.cpu_pct != null ? `${sys.cpu_pct}%` : "--";
+      $("sysMem").textContent = sys.memory_usage_pct != null
+        ? `${sys.memory_usage_pct}% (可用 ${sys.memory_available_kb ?? "--"} KB)`
+        : "--";
+      $("sysUptime").textContent = formatUptime(sys.uptime_sec);
+      $("sysTime").textContent = sys.device_time || "--";
+      const tm = data.time || {};
+      $("sysTz").textContent = tm.mode ? `${tm.mode} / ${tm.time_zone || ""}` : "--";
+      const st = data.storage || {};
+      $("sysStorage").textContent = `HDD ${st.hdd_count ?? 0} / NAS ${st.nas_count ?? 0}`;
+
+      const nets = data.network || [];
+      $("sysNetBox").innerHTML = nets.length
+        ? nets.map((n) =>
+            `<div class="mono-line">NIC ${escapeHtml(n.id)}: ${escapeHtml(n.ip)} · ${escapeHtml(n.speed)}Mbps/${escapeHtml(n.duplex)} · ${escapeHtml(n.mac)}</div>`
+          ).join("")
+        : "无网络接口信息";
+
+      const fbox = $("forbiddenBox");
+      const flist = data.forbidden_endpoints || [];
+      $("forbiddenSummary").textContent = `未开放 / 403 接口清单（${flist.length} 个）`;
+      fbox.innerHTML = "";
+      flist.forEach((p) => {
+        const c = document.createElement("span");
+        c.className = "cap-chip warn";
+        c.textContent = p;
+        fbox.appendChild(c);
+      });
+    } catch (err) {
+      toast("读取官方能力失败: " + err.message, "err");
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Event Bindings
+  // ------------------------------------------------------------------
+
+  document.querySelectorAll("#ptzPad .ptz-btn[data-pan]").forEach((btn) => {
+    bindHoldButton(btn, Number(btn.dataset.pan), Number(btn.dataset.tilt), 0);
+  });
+  bindHoldButton($("zoomOutBtn"), 0, 0, -1);
+  bindHoldButton($("zoomInBtn"), 0, 0, 1);
+  $("ptzStopBtn").addEventListener("click", stopMove);
+
+  $("modeHold").addEventListener("click", () => {
+    state.mode = "hold";
+    $("modeHold").classList.add("active");
+    $("modeStep").classList.remove("active");
+  });
+  $("modeStep").addEventListener("click", () => {
+    state.mode = "step";
+    $("modeStep").classList.add("active");
+    $("modeHold").classList.remove("active");
+  });
+
+  $("speedRange").addEventListener("input", (e) => {
+    state.speed = Number(e.target.value);
+    $("speedVal").textContent = String(state.speed);
+  });
+
+  $("fillCurrentBtn").addEventListener("click", fillAbsoluteFromCurrent);
+  $("absGoBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const payload = {
+        azimuth_deg: Number($("absAz").value),
+        elevation_deg: Number($("absEl").value),
+        zoom_x: Number($("absZm").value),
+      };
+      await api("/api/ptz/absolute", { method: "POST", body: JSON.stringify(payload) });
+      toast(`已下发定位: ${payload.azimuth_deg}° / ${payload.elevation_deg}° / ${payload.zoom_x}×`, "ok");
+    } catch (err) {
+      toast("定位失败: " + err.message, "err");
+    }
+  }));
+
+  $("refreshPresetsBtn").addEventListener("click", loadPresets);
+  $("savePresetBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    const id = Number($("presetIdInput").value);
+    const maxNum = state.caps.max_preset_num || 300;
+    const specials = new Set(state.caps.special_preset_ids || []);
+    const name = $("presetNameInput").value.trim() || `预置位${id}`;
+    if (!Number.isInteger(id) || id < 1 || id > maxNum) {
+      toast(`请输入 1–${maxNum} 之间的预置位编号`, "err");
+      return;
+    }
+    if (specials.has(id)) {
+      toast(`编号 ${id} 是设备内置指令预置位，禁止覆盖`, "err");
+      return;
+    }
+    try {
+      await api("/api/ptz/preset/set", { method: "POST", body: JSON.stringify({ id, name }) });
+      toast(`已保存预置位 #${id}「${name}」`, "ok");
+      $("presetNameInput").value = "";
+      loadPresets();
+    } catch (err) {
+      toast("保存预置位失败: " + err.message, "err");
+    }
+  }));
+
+  $("streamSelect").addEventListener("change", async (e) => {
+    const sid = e.target.value;
+    try {
+      const data = await api("/api/stream", { method: "POST", body: JSON.stringify({ stream_id: sid }) });
+      applyWorkerUI(data.stream_worker);
+      refreshMjpegImg();
+      toast(`已切换至码流 ${sid}`, "ok");
+    } catch (err) {
+      toast("切换码流失败: " + err.message, "err");
+    }
+  });
+
+  $("restartStreamBtn").addEventListener("click", async () => {
+    try {
+      await api("/api/stream/restart", { method: "POST", body: "{}" });
+      refreshMjpegImg();
+      toast("正在重连视频流...", "");
+    } catch (err) {
+      toast("重连失败: " + err.message, "err");
+    }
+  });
+
+  $("toggleHudBtn").addEventListener("click", () => {
+    $("crosshair").classList.toggle("on");
+  });
+
+  $("toggle3dBtn").addEventListener("click", () => {
+    state.box3dMode = !state.box3dMode;
+    $("toggle3dBtn").classList.toggle("active-toggle", state.box3dMode);
+    $("box3dLayer").classList.toggle("on", state.box3dMode);
+    toast(state.box3dMode ? "已开启 3D 框选：在画面拖拽框选即可定位放大" : "已关闭 3D 框选", "");
+  });
+
+  // 3D Box Drag-to-Zoom on viewport (accounts for object-fit: contain letterbox bars)
+  (() => {
+    const layer = $("box3dLayer");
+    const rectEl = $("box3dRect");
+    const imgEl = $("liveImg");
+    let startPt = null;
+
+    function getRenderedVideoRect(containerRect) {
+      const nw = imgEl.naturalWidth || 0;
+      const nh = imgEl.naturalHeight || 0;
+      const cw = containerRect.width;
+      const ch = containerRect.height;
+      if (!nw || !nh || !cw || !ch) {
+        return { left: 0, top: 0, width: cw, height: ch };
+      }
+      const imgAspect = nw / nh;
+      const boxAspect = cw / ch;
+      if (imgAspect > boxAspect) {
+        const h = cw / imgAspect;
+        return { left: 0, top: (ch - h) / 2, width: cw, height: h };
+      }
+      const w = ch * imgAspect;
+      return { left: (cw - w) / 2, top: 0, width: w, height: ch };
+    }
+
+    layer.addEventListener("pointerdown", (e) => {
+      if (!state.box3dMode) return;
+      e.preventDefault();
+      layer.setPointerCapture?.(e.pointerId);
+      const r = layer.getBoundingClientRect();
+      startPt = {
+        x: Math.max(0, Math.min(r.width, e.clientX - r.left)),
+        y: Math.max(0, Math.min(r.height, e.clientY - r.top)),
+      };
+      rectEl.style.left = `${startPt.x}px`;
+      rectEl.style.top = `${startPt.y}px`;
+      rectEl.style.width = "0px";
+      rectEl.style.height = "0px";
+      rectEl.style.display = "block";
+    });
+    layer.addEventListener("pointermove", (e) => {
+      if (!startPt) return;
+      const r = layer.getBoundingClientRect();
+      const cx = Math.max(0, Math.min(r.width, e.clientX - r.left));
+      const cy = Math.max(0, Math.min(r.height, e.clientY - r.top));
+      const left = Math.min(startPt.x, cx);
+      const top = Math.min(startPt.y, cy);
+      rectEl.style.left = `${left}px`;
+      rectEl.style.top = `${top}px`;
+      rectEl.style.width = `${Math.abs(cx - startPt.x)}px`;
+      rectEl.style.height = `${Math.abs(cy - startPt.y)}px`;
+    });
+    const finishDrag = async (e) => {
+      if (!startPt) return;
+      const s = startPt;
+      startPt = null;
+      rectEl.style.display = "none";
+      const r = layer.getBoundingClientRect();
+      const v = getRenderedVideoRect(r);
+      if (v.width <= 0 || v.height <= 0) return;
+      const ex = Math.max(0, Math.min(r.width, e.clientX - r.left));
+      const ey = Math.max(0, Math.min(r.height, e.clientY - r.top));
+      const clamp01 = (val) => Math.max(0, Math.min(1, val));
+      const startX = Math.round(clamp01((s.x - v.left) / v.width) * 255);
+      const startY = Math.round(clamp01(1 - (s.y - v.top) / v.height) * 255);
+      const endX = Math.round(clamp01((ex - v.left) / v.width) * 255);
+      const endY = Math.round(clamp01(1 - (ey - v.top) / v.height) * 255);
+      try {
+        await api("/api/ptz/3d", {
+          method: "POST",
+          body: JSON.stringify({
+            start_x: startX,
+            start_y: startY,
+            end_x: endX,
+            end_y: endY,
+          }),
+        });
+        toast("已执行 3D 框选定位", "ok");
+      } catch (err) {
+        toast("3D 定位失败: " + err.message, "err");
+      }
+    };
+    layer.addEventListener("pointerup", finishDrag);
+    layer.addEventListener("pointercancel", () => {
+      startPt = null;
+      rectEl.style.display = "none";
+    });
+  })();
+
+  $("overlayScanBtn").addEventListener("click", () => {
+    switchTab("system");
+    discoverCameras();
+  });
+
+  $("clearRecordingsBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    if (!confirm("确定清空所有已停止的本地录像文件吗？此操作不可撤销。")) return;
+    try {
+      const res = await api("/api/media/clear", {
+        method: "POST",
+        body: JSON.stringify({ kind: "recordings" }),
+      });
+      toast(`已清理 ${res.removed} 个录像文件`, "ok");
+      loadMedia();
+    } catch (err) {
+      toast("清空失败: " + err.message, "err");
+    }
+  }));
+
+  $("clearCapturesBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    if (!confirm("确定清空所有本地抓拍图片吗？此操作不可撤销。")) return;
+    try {
+      const res = await api("/api/media/clear", {
+        method: "POST",
+        body: JSON.stringify({ kind: "captures" }),
+      });
+      toast(`已清理 ${res.removed} 张抓拍图片`, "ok");
+      loadMedia();
+    } catch (err) {
+      toast("清空失败: " + err.message, "err");
+    }
+  }));
+
+  $("alertToggleBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const path = state.alertsRunning ? "/api/alerts/stop" : "/api/alerts/start";
+      const res = await api(path, { method: "POST", body: "{}" });
+      applyAlertsUI(res.alerts);
+      toast(res.alerts.running ? "已开启实时告警监听" : "已停止实时告警监听", "ok");
+    } catch (err) {
+      toast("告警监听操作失败: " + err.message, "err");
+    }
+  }));
+
+  $("alertClearBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/alerts/clear", { method: "POST", body: "{}" });
+      applyAlertsUI(res.alerts);
+    } catch (_) {}
+  });
+
+  $("recordBtn").addEventListener("click", (e) => withBusy(e.currentTarget, toggleRecording));
+  $("mediaRecBtn").addEventListener("click", (e) => withBusy(e.currentTarget, toggleRecording));
+  $("refreshMediaBtn").addEventListener("click", loadMedia);
+  $("mediaModalClose").addEventListener("click", closeMediaModal);
+  $("mediaModal").addEventListener("click", (e) => {
+    if (e.target === $("mediaModal")) closeMediaModal();
+  });
+
+  $("tlToggleBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      if (state.timelapseRunning) {
+        const res = await api("/api/timelapse/stop", { method: "POST", body: "{}" });
+        applyTimelapseUI(res.timelapse);
+        toast("已停止定时抓拍", "ok");
+      } else {
+        const interval = Number($("tlIntervalInput").value || 30);
+        const res = await api("/api/timelapse/start", {
+          method: "POST",
+          body: JSON.stringify({ interval_sec: interval }),
+        });
+        applyTimelapseUI(res.timelapse);
+        toast(`已开启定时抓拍（每 ${res.timelapse.interval_sec} 秒）`, "ok");
+      }
+    } catch (err) {
+      toast("定时抓拍操作失败: " + err.message, "err");
+    }
+  }));
+
+  $("refreshPatrolsBtn").addEventListener("click", loadPatrols);
+  $("savePatrolBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    const id = Number($("patrolIdInput").value);
+    const name = $("patrolNameInput").value.trim() || `巡航${id}`;
+    const speed = Number($("patrolSpeedInput").value || 15);
+    const delay = Number($("patrolDelayInput").value || 15);
+    const rawSeq = $("patrolPresetsInput").value.trim();
+    const presetIds = rawSeq
+      .split(/[,，\s]+/)
+      .map((s) => Number(s))
+      .filter((n) => Number.isInteger(n) && n >= 1);
+    if (!presetIds.length) {
+      toast("请输入至少一个有效的预置位编号（逗号分隔）", "err");
+      return;
+    }
+    try {
+      await api("/api/ptz/patrol/save", {
+        method: "POST",
+        body: JSON.stringify({
+          id,
+          name,
+          enabled: true,
+          sequences: presetIds.map((pid) => ({ preset_id: pid, speed, delay })),
+        }),
+      });
+      toast(`已保存巡航路径 #${id}`, "ok");
+      loadPatrols();
+    } catch (err) {
+      toast("保存巡航失败: " + err.message, "err");
+    }
+  }));
+
+  $("applySmartBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const res = await api("/api/events/smart", {
+        method: "POST",
+        body: JSON.stringify({
+          line_enabled: $("smartLineChk").checked,
+          field_enabled: $("smartFieldChk").checked,
+        }),
+      });
+      if (res.smart) {
+        $("smartLineChk").checked = !!res.smart.line_enabled;
+        $("smartFieldChk").checked = !!res.smart.field_enabled;
+      }
+      toast("智能侦测开关已应用", "ok");
+    } catch (err) {
+      toast("应用智能侦测失败: " + err.message, "err");
+    }
+  }));
+
+  $("audVolRange").addEventListener("input", () => {
+    $("audVolVal").textContent = $("audVolRange").value;
+  });
+  $("applyAudioBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const res = await api("/api/audio", {
+        method: "POST",
+        body: JSON.stringify({
+          audio_enabled: $("audEnabledChk").checked,
+          two_way_enabled: $("audTwoWayChk").checked,
+          speaker_volume: Number($("audVolRange").value),
+        }),
+      });
+      applyAudioFields(res.audio);
+      toast("音频设置已应用", "ok");
+    } catch (err) {
+      toast("应用音频设置失败: " + err.message, "err");
+    }
+  }));
+
+  $("syncTimeBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const res = await api("/api/system/time/sync", { method: "POST", body: "{}" });
+      if (res.time && res.time.local_time) {
+        $("sysTime").textContent = res.time.local_time;
+        $("sysTz").textContent = `${res.time.mode || "manual"} / ${res.time.time_zone || ""}`;
+      }
+      toast("已同步本机时间到摄像头", "ok");
+    } catch (err) {
+      toast("同步时间失败: " + err.message, "err");
+    }
+  }));
+
+  $("saveSnapBtn").addEventListener("click", saveSnapshot);
+  $("downloadSnapBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const res = await fetch(`/api/snapshot?download=1&t=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `请求失败 (${res.status})`);
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get("Content-Disposition") || "";
+      const match = disp.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : `hik_snapshot_${Date.now()}.jpg`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      toast("下载抓拍失败: " + err.message, "err");
+    }
+  }));
+
+  $("fullscreenBtn").addEventListener("click", toggleFullscreen);
+  $("viewport").addEventListener("dblclick", toggleFullscreen);
+  $("liveImg").addEventListener("error", () => scheduleMjpegReconnect(1500));
+
+  window.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName) || "";
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      stopMove();
+      return;
+    }
+    if (e.code === "KeyP") {
+      e.preventDefault();
+      saveSnapshot();
+      return;
+    }
+    const vec = KEY_MAP[e.code];
+    if (!vec) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    state.activeKey = e.code;
+    state.activeKeyMode = state.mode;
+    if (state.mode === "step") {
+      sendMove(vec[0], vec[1], vec[2], 350);
+    } else {
+      sendMove(vec[0], vec[1], vec[2]);
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.code === state.activeKey) {
+      const startedMode = state.activeKeyMode;
+      state.activeKey = null;
+      state.activeKeyMode = null;
+      if (startedMode === "hold" || state.moving) stopMove();
+    }
+  });
+
+  // Safety stop when window loses focus or hides; resume polling & stream on return
+  window.addEventListener("blur", () => {
+    if (state.moving) stopMove();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (state.moving) stopMove();
+      if (state.pollTimer) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = null;
+      }
+    } else {
+      pollStatus();
+      if (state.configured && Date.now() - state.lastAutoReconnect > 3000) {
+        state.lastAutoReconnect = Date.now();
+        refreshMjpegImg();
+      }
+    }
+  });
+
+  // Tabs
+  document.querySelectorAll(".side-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  $("discoverBtn").addEventListener("click", (e) => withBusy(e.currentTarget, discoverCameras));
+  $("saveConfigBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const payload = {
+        host: $("cfgHost").value.trim(),
+        http_port: Number($("cfgHttpPort").value || 80),
+        rtsp_port: Number($("cfgRtspPort").value || 554),
+        username: $("cfgUser").value.trim() || "admin",
+        channel: Number($("cfgChannel").value || 1),
+        mac: $("cfgMac").value.trim(),
+      };
+      const pwd = $("cfgPass").value;
+      if (pwd) payload.password = pwd;
+      const res = await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
+      applyConfigForm(res.config);
+      state.infoLoaded = false;
+      state.presetsLoaded = false;
+      state.capsLoaded = false;
+      toast("连接配置已保存，正在重连摄像头...", "ok");
+      refreshMjpegImg();
+      await loadInfo();
+      await loadPresets({ silent: true });
+      pollStatus();
+    } catch (err) {
+      toast("保存配置失败: " + err.message, "err");
+    }
+  }));
+
+  // Range readout bindings
+  IMAGE_SLIDERS.forEach(([inpId, valId]) => {
+    $(inpId).addEventListener("input", () => {
+      $(valId).textContent = $(inpId).value;
+    });
+  });
+
+  $("refreshCapsBtn").addEventListener("click", loadCapabilitiesOverview);
+  $("refreshSysBtn").addEventListener("click", loadCapabilitiesOverview);
+
+  $("applyImageBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const payload = {
+        ircut_type: $("imgIrcut").value,
+        white_balance: $("imgWb").value,
+        focus_style: $("imgFocus").value,
+        wdr_mode: $("imgWdr").value,
+        flip_enabled: $("imgFlip").checked,
+        hlc_enabled: $("imgHlc").checked,
+      };
+      IMAGE_SLIDERS.forEach(([inpId, _valId, key]) => {
+        payload[key] = Number($(inpId).value);
+      });
+      const res = await api("/api/image", { method: "POST", body: JSON.stringify(payload) });
+      applyImageFields(res.image);
+      toast("图像设置已应用", "ok");
+    } catch (err) {
+      toast("应用图像设置失败: " + err.message, "err");
+    }
+  }));
+
+  $("applyOverlayBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const ovRes = await api("/api/overlays", {
+        method: "POST",
+        body: JSON.stringify({
+          date_time_enabled: $("ovDateTime").checked,
+          display_week: $("ovWeek").checked,
+          channel_name_enabled: $("ovChannelName").checked,
+          privacy_mask_enabled: $("ovPrivacy").checked,
+        }),
+      });
+      const mvRes = await api("/api/events/motion", {
+        method: "POST",
+        body: JSON.stringify({ enabled: $("evMotion").checked }),
+      });
+      applyOverlayFields(ovRes.overlays, mvRes);
+      toast("叠加与侦测设置已应用", "ok");
+    } catch (err) {
+      toast("应用设置失败: " + err.message, "err");
+    }
+  }));
+
+  $("applyParkBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const res = await api("/api/ptz/parkaction", {
+        method: "POST",
+        body: JSON.stringify({
+          enabled: $("parkEnabled").checked,
+          parktime: Number($("parkTime").value),
+          action_num: Number($("parkPresetNum").value),
+        }),
+      });
+      applyParkFields(res.parkaction);
+      toast("守望动作已保存", "ok");
+    } catch (err) {
+      toast("保存守望动作失败: " + err.message, "err");
+    }
+  }));
+
+  // Initial load
+  loadConfig().then(() => {
+    if (state.configured) {
+      loadInfo({ silent: true });
+      loadPresets({ silent: true });
+    }
+    pollStatus();
+  });
+})();
