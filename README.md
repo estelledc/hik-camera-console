@@ -12,7 +12,8 @@
 | `camera_console/xml_utils.py` | XML 解析/打补丁、参数校验与凭证脱敏 `redact()` |
 | `camera_console/isapi.py` | 线程安全 ISAPI 客户端（直连绕过代理、Digest 认证、PTZ 急停、图像/叠加/事件/守望接口） |
 | `camera_console/worker.py` | `RTSPMjpegWorker` 单例 `ffmpeg` 拉流、断流超时看门狗与 MJPEG 广播 |
-| `camera_console/media.py` | 无损 MP4 录像（`-c:v copy` 分片防断电损坏）、定时抓拍与安全媒体文件管理 |
+| `camera_console/audio.py` | `RTSPAudioWorker` 实时声音监听广播、纯 Python G.711 A-law 编码与 `TwoWayAudioSession` 双向对讲 |
+| `camera_console/media.py` | 无损 MP4 录像（`-c:v copy` 分片防断电损坏）、定时抓拍、告警监听联动抓拍与安全媒体管理 |
 | `camera_console/http_api.py` | 本地 HTTP 服务、路由分发、运行期重配置、Range 媒体播放、CSRF 校验与静态资源托管 |
 | `index.html` | 控制台页面骨架（无外部 CDN） |
 | `static/style.css` | 暗色主题样式 |
@@ -94,6 +95,9 @@ python3 server.py
 | `GET` | `/` | 控制台前端页面（每次请求直接读取 `index.html`） |
 | `GET` | `/static/*` | 控制台静态资源（`style.css` / `app.js`，实时从磁盘读取，无缓存） |
 | `GET` | `/stream.mjpg` | 共享 `ffmpeg` 进程输出的 MJPEG 实时流 |
+| `GET` | `/stream.audio` | 共享 `ffmpeg` 进程输出的低延迟音频监听流（MP3/WAV） |
+| `GET` | `/api/audio/status` | 实时监听与双向对讲状态 |
+| `GET` | `/api/smart/zones` | 读取越界线、入侵区域与移动侦测 18×22 网格坐标 |
 | `GET` | `/api/health` | 轻量健康检查（不请求摄像头，仅返回本地服务与流状态） |
 | `GET` | `/api/config` | 读取当前非敏感连接配置（永不返回密码） |
 | `POST` | `/api/config` | 更新连接配置、以 `0600` 权限持久化到 `config.local.json` 并立即生效 |
@@ -112,7 +116,9 @@ python3 server.py
 | `POST` | `/api/timelapse/{start,stop}` | 启动/停止定时抓拍（`5–3600` 秒间隔） |
 | `POST` | `/api/media/clear` | 按需清空 `captures` 或已停止的 `recordings` 文件 |
 | `GET` | `/api/alerts` | 读取实时告警监听状态与最近告警事件 |
-| `POST` | `/api/alerts/{start,stop,clear}` | 手动开启/停止实时告警事件流监听或清空记录 |
+| `POST` | `/api/alerts/{start,stop,clear,config}` | 开启/停止实时告警事件流监听、清空记录或配置告警自动抓拍冷却 |
+| `POST` | `/api/talk/{start,stop,chunk}` | 开启/停止双向对讲会话并推送 G.711 A-law / PCM16LE 音频块 |
+| `POST` | `/api/smart/{line,field}` | 更新越界侦测线或区域入侵 4 顶点多边形与规则参数 |
 | `POST` | `/api/ptz/continuous` | `{pan, tilt, zoom, duration_ms?}` 连续或点动控制 |
 | `POST` | `/api/ptz/stop` | 立即停止云台运动并取消自动急停定时器 |
 | `POST` | `/api/ptz/absolute` | `{azimuth_deg, elevation_deg, zoom_x}` 绝对定位 |
@@ -125,9 +131,9 @@ python3 server.py
 | `POST` | `/api/ptz/parkaction` | 更新空闲守望动作配置 |
 | `POST` | `/api/image` | 更新图像与光学参数（仅回读图像子配置） |
 | `POST` | `/api/overlays` | 更新时间/星期/通道名 OSD 与隐私遮蔽开关 |
-| `POST` | `/api/events/motion` | 更新移动侦测开关 |
+| `POST` | `/api/events/motion` | 更新移动侦测开关、灵敏度与 18×22 网格区域 |
 | `POST` | `/api/events/smart` | 更新越界侦测与区域入侵开关 |
-| `POST` | `/api/audio` | 更新音频采集、双向对讲开关与扬声器音量 |
+| `POST` | `/api/audio` | 更新音频采集、双向对讲开关、主码流音频封装与扬声器音量 |
 | `POST` | `/api/system/time/sync` | 一键将本机当前时间同步到摄像头 |
 | `POST` | `/api/stream` | `{stream_id}` 切换码流（`101`/`103`/`102`） |
 | `POST` | `/api/stream/restart` | 重启 `ffmpeg` 拉流子进程 |
@@ -140,8 +146,6 @@ python3 server.py
 
 ## 后续可扩展方向
 
-- 录像功能（独立 `ffmpeg -c:v copy` 写入 MP4，无需重编码）
-- fMP4 / WebRTC 进一步降低带宽与 CPU 占用
-- 定时抓拍、移动侦测事件或巡检脚本
-- 局域网 SADP 设备发现（需绑定物理网卡 `IP_BOUND_IF`）
-- 打包为 macOS 菜单栏应用或 LaunchAgent 常驻服务
+- fMP4 / WebRTC 进一步降低视频带宽与 CPU 占用
+- 多设备管理（在同一控制台切换多台海康摄像头）
+- 打包为 macOS 菜单栏应用或通过 `./start.sh install-autostart` 启用 LaunchAgent 常驻服务

@@ -17,6 +17,7 @@ import threading
 from typing import Any, Callable, Dict, Optional, Tuple
 import urllib.parse
 
+from .audio import RTSPAudioWorker, TwoWayAudioSession
 from .config import (
     AppConfig,
     CAPTURES_DIR,
@@ -71,7 +72,11 @@ class AppState:
         self.timelapse = TimelapseWorker(
             self.capture_snapshot, captures_dir=captures_dir
         )
-        self.alerts = AlertStreamWorker(cfg)
+        self.alerts = AlertStreamWorker(
+            cfg, capture_fn=self.capture_snapshot, captures_dir=captures_dir
+        )
+        self.audio_worker = RTSPAudioWorker(cfg, ffmpeg_bin)
+        self.talk = TwoWayAudioSession(cfg, self.isapi)
         self.allowed_hosts = {
             f"127.0.0.1:{cfg.listen_port}",
             f"localhost:{cfg.listen_port}",
@@ -89,6 +94,8 @@ class AppState:
             self.worker.reconfigure(new_cfg)
             self.recorder.reconfigure(new_cfg)
             self.alerts.reconfigure(new_cfg)
+            self.audio_worker.reconfigure(new_cfg)
+            self.talk.reconfigure(new_cfg)
 
     def capture_snapshot(self) -> Tuple[bytes, str]:
         ch = self.cfg.channel
@@ -246,6 +253,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._serve_mjpeg()
             return
 
+        if path == "/stream.audio":
+            self._serve_audio()
+            return
+
         routes: Dict[str, Callable[[Dict[str, list]], None]] = {
             "/api/health": self._get_health,
             "/api/config": self._get_config,
@@ -256,6 +267,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "/api/patrols": self._get_patrols,
             "/api/media": self._get_media,
             "/api/alerts": self._get_alerts,
+            "/api/audio/status": self._get_audio_status,
+            "/api/smart/zones": self._get_smart_zones,
             "/api/capabilities/overview": self._get_capabilities_overview,
             "/api/snapshot": self._get_snapshot,
         }
@@ -343,6 +356,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "configured": app.cfg.is_configured,
                 "stream_worker": app.worker.status(),
+                "audio_worker": app.audio_worker.status(),
+                "talk": app.talk.status(),
                 "recorder": app.recorder.status(),
                 "timelapse": app.timelapse.status(),
                 "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -398,6 +413,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "ptz": ptz_data,
                 "ptz_error": ptz_error,
                 "stream_worker": app.worker.status(),
+                "audio_worker": app.audio_worker.status(),
+                "talk": app.talk.status(),
                 "recorder": app.recorder.status(),
                 "timelapse": app.timelapse.status(),
                 "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -431,6 +448,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _get_alerts(self, _qs: Dict[str, list]) -> None:
         self._send_json({"ok": True, "alerts": self.server.app.alerts.status()})
+
+    def _get_audio_status(self, _qs: Dict[str, list]) -> None:
+        app = self.server.app
+        self._send_json(
+            {
+                "ok": True,
+                "listen": app.audio_worker.status(),
+                "talk": app.talk.status(),
+            }
+        )
+
+    def _get_smart_zones(self, _qs: Dict[str, list]) -> None:
+        self._send_json({"ok": True, **self.server.app.isapi.get_smart_zones()})
 
     def _get_capabilities_overview(self, _qs: Dict[str, list]) -> None:
         overview = self.server.app.isapi.get_capabilities_overview()
@@ -501,6 +531,32 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"\r\n")
         self.wfile.flush()
 
+    def _serve_audio(self) -> None:
+        worker = self.server.app.audio_worker
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", worker.content_type)
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        worker.register_listener()
+        last_seq = -1
+        try:
+            while not worker.is_shutdown():
+                seq, chunk = worker.wait_next_chunk(last_seq, timeout=2.0)
+                if chunk is None:
+                    if worker.is_shutdown() or self._is_client_disconnected():
+                        break
+                    continue
+                last_seq = seq
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            worker.unregister_listener()
+
     # ------------------------------------------------------------------
     # POST routes
     # ------------------------------------------------------------------
@@ -508,7 +564,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._check_origin():
             return
-        path = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/talk/chunk":
+            self._post_talk_chunk(urllib.parse.parse_qs(parsed.query))
+            return
         routes: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "/api/config": self._post_config,
             "/api/ptz/continuous": self._post_ptz_continuous,
@@ -530,6 +590,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "/api/alerts/start": self._post_alerts_start,
             "/api/alerts/stop": self._post_alerts_stop,
             "/api/alerts/clear": self._post_alerts_clear,
+            "/api/alerts/config": self._post_alerts_config,
+            "/api/talk/start": self._post_talk_start,
+            "/api/talk/stop": self._post_talk_stop,
+            "/api/smart/line": self._post_smart_line,
+            "/api/smart/field": self._post_smart_field,
             "/api/image": self._post_image,
             "/api/overlays": self._post_overlays,
             "/api/events/motion": self._post_motion,
@@ -695,8 +760,63 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     pass
         return {"removed": removed}
 
-    def _post_alerts_start(self, _data: Dict[str, Any]) -> Dict[str, Any]:
-        return {"alerts": self.server.app.alerts.start()}
+    def _post_alerts_start(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        auto_snap = bool(data["auto_snapshot"]) if "auto_snapshot" in data else None
+        cooldown = (
+            safe_int(data["cooldown_sec"], 3, 300, "cooldown_sec")
+            if "cooldown_sec" in data
+            else None
+        )
+        return {
+            "alerts": self.server.app.alerts.start(
+                auto_snapshot=auto_snap, cooldown_sec=cooldown
+            )
+        }
+
+    def _post_alerts_config(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        auto_snap = bool(data["auto_snapshot"]) if "auto_snapshot" in data else None
+        cooldown = (
+            safe_int(data["cooldown_sec"], 3, 300, "cooldown_sec")
+            if "cooldown_sec" in data
+            else None
+        )
+        return {
+            "alerts": self.server.app.alerts.configure(
+                auto_snapshot=auto_snap, cooldown_sec=cooldown
+            )
+        }
+
+    def _post_talk_start(self, _data: Dict[str, Any]) -> Dict[str, Any]:
+        return {"talk": self.server.app.talk.start()}
+
+    def _post_talk_stop(self, _data: Dict[str, Any]) -> Dict[str, Any]:
+        return {"talk": self.server.app.talk.stop()}
+
+    def _post_talk_chunk(self, qs: Dict[str, list]) -> None:
+        try:
+            length_raw = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_raw)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length") from exc
+            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
+                raise ValueError("Invalid audio chunk size")
+            raw = self.rfile.read(length)
+            fmt = qs.get("format", ["alaw"])[0]
+            talk = self.server.app.talk.push_audio(raw, fmt=fmt)
+            self._send_json({"ok": True, "talk": talk})
+        except (ValueError, TypeError) as exc:
+            msg = redact(str(exc), self.server.app.cfg.password)
+            self._send_json({"ok": False, "error": msg}, status=HTTPStatus.BAD_REQUEST)
+        except Exception as exc:
+            msg = redact(str(exc), self.server.app.cfg.password)
+            self._send_json({"ok": False, "error": msg}, status=HTTPStatus.BAD_GATEWAY)
+
+    def _post_smart_line(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return {"line": self.server.app.isapi.update_line_detection(data)}
+
+    def _post_smart_field(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return {"field": self.server.app.isapi.update_field_detection(data)}
 
     def _post_alerts_stop(self, _data: Dict[str, Any]) -> Dict[str, Any]:
         return {"alerts": self.server.app.alerts.stop()}
@@ -731,9 +851,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         return {"overlays": self.server.app.isapi.update_overlays(data)}
 
     def _post_motion(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self.server.app.isapi.update_motion_detection(
-            bool(data.get("enabled", False))
-        )
+        return self.server.app.isapi.update_motion_detection(payload=data)
 
     def _post_parkaction(self, data: Dict[str, Any]) -> Dict[str, Any]:
         return {"parkaction": self.server.app.isapi.update_parkaction(data)}
@@ -855,6 +973,8 @@ def main() -> None:
                 app.isapi.stop_move(timeout=1.2)
         except Exception:
             pass
+        app.talk.shutdown()
+        app.audio_worker.shutdown()
         app.alerts.shutdown()
         app.timelapse.shutdown()
         app.recorder.shutdown()

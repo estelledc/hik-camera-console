@@ -447,8 +447,15 @@ def resolve_safe_media_path(
 class AlertStreamWorker:
     """Opt-in listener for Hikvision /ISAPI/Event/notification/alertStream."""
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        capture_fn: Optional[Callable[[], Tuple[bytes, str]]] = None,
+        captures_dir: Path = CAPTURES_DIR,
+    ) -> None:
         self._cfg = cfg
+        self._capture_fn = capture_fn
+        self._captures_dir = captures_dir
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -456,6 +463,10 @@ class AlertStreamWorker:
         self._connected = False
         self._error = ""
         self._events: Deque[Dict[str, Any]] = deque(maxlen=50)
+        self._event_seq = 0
+        self._auto_snapshot = False
+        self._cooldown_sec = 10
+        self._last_snapshot_ts: Optional[float] = None
         self._resp: Any = None
 
     def reconfigure(self, cfg: AppConfig) -> None:
@@ -466,8 +477,28 @@ class AlertStreamWorker:
         if was_running and cfg.is_configured:
             self.start()
 
-    def start(self) -> Dict[str, Any]:
+    def configure(
+        self,
+        auto_snapshot: Optional[bool] = None,
+        cooldown_sec: Optional[int] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
+            if auto_snapshot is not None:
+                self._auto_snapshot = bool(auto_snapshot)
+            if cooldown_sec is not None:
+                self._cooldown_sec = max(3, min(300, int(cooldown_sec)))
+            return self._status_locked()
+
+    def start(
+        self,
+        auto_snapshot: Optional[bool] = None,
+        cooldown_sec: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if auto_snapshot is not None:
+                self._auto_snapshot = bool(auto_snapshot)
+            if cooldown_sec is not None:
+                self._cooldown_sec = max(3, min(300, int(cooldown_sec)))
             if not self._cfg.is_configured:
                 raise RuntimeError("尚未配置摄像头连接信息")
             if self._running:
@@ -534,6 +565,56 @@ class AlertStreamWorker:
             "channel": find_local("channelID") or "1",
         }
 
+    def _record_event(self, ev: Dict[str, Any]) -> Dict[str, Any]:
+        do_snap = False
+        with self._lock:
+            self._event_seq += 1
+            ev["id"] = self._event_seq
+            self._events.appendleft(ev)
+            now = time.monotonic()
+            if (
+                self._auto_snapshot
+                and self._capture_fn is not None
+                and (
+                    self._last_snapshot_ts is None
+                    or (now - self._last_snapshot_ts) >= self._cooldown_sec
+                )
+            ):
+                self._last_snapshot_ts = now
+                do_snap = True
+        if do_snap:
+            threading.Thread(
+                target=self._capture_for_event,
+                args=(ev,),
+                name="alert-auto-snap",
+                daemon=True,
+            ).start()
+        return ev
+
+    def _capture_for_event(self, ev: Dict[str, Any]) -> None:
+        cap_fn = self._capture_fn
+        if cap_fn is None:
+            return
+        try:
+            jpg, _ = cap_fn()
+            self._captures_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_type = "".join(
+                ch for ch in str(ev.get("type", "event")) if ch.isalnum() or ch in ("_", "-")
+            )[:24] or "event"
+            fname = f"alert_{ts}_{safe_type}.jpg"
+            out_path = self._captures_dir / fname
+            idx = 1
+            while out_path.exists():
+                fname = f"alert_{ts}_{safe_type}_{idx}.jpg"
+                out_path = self._captures_dir / fname
+                idx += 1
+            out_path.write_bytes(jpg)
+            with self._lock:
+                ev["snapshot"] = fname
+        except Exception:
+            pass
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             with self._lock:
@@ -571,8 +652,7 @@ class AlertStreamWorker:
                         buf = buf[e:]
                         ev = self.parse_alert_xml(xml_chunk)
                         if ev:
-                            with self._lock:
-                                self._events.appendleft(ev)
+                            self._record_event(ev)
             except Exception as exc:
                 if not self._stop_event.is_set():
                     with self._lock:
@@ -596,6 +676,8 @@ class AlertStreamWorker:
             "running": self._running,
             "connected": self._connected,
             "error": self._error,
+            "auto_snapshot": self._auto_snapshot,
+            "cooldown_sec": self._cooldown_sec,
             "events": list(self._events),
         }
 

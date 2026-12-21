@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from camera_console.audio import RTSPAudioWorker, TwoWayAudioSession, pcm16le_to_alaw
 from camera_console.config import (
     AppConfig,
     DEFAULT_SPECIAL_PRESETS,
@@ -30,7 +31,16 @@ from camera_console.media import (
 )
 from camera_console.worker import RTSPMjpegWorker
 from camera_console.xml_utils import (
+    decode_motion_grid,
+    encode_motion_grid,
+    motion_rect_to_grid,
     parse_bool_caps_xml,
+    parse_field_detection_xml,
+    parse_line_detection_xml,
+    parse_motion_detection_xml,
+    patch_field_detection_xml,
+    patch_line_detection_xml,
+    patch_motion_detection_xml,
     redact,
     safe_bool_str,
     safe_enum,
@@ -414,6 +424,254 @@ class HttpApiTests(unittest.TestCase):
             self.assertEqual(len(list_media_files(cap_dir, (".jpg",))), 1)
             with self.assertRaises(ValueError):
                 resolve_safe_media_path(cap_dir, "../evil.jpg", (".jpg",))
+
+
+class AudioAndSmartZoneTests(unittest.TestCase):
+    def test_pcm16le_to_alaw_matches_alaw_format(self) -> None:
+        import struct
+        pcm = struct.pack("<6h", 0, 1000, -1000, 16000, -16000, -32768)
+        encoded = pcm16le_to_alaw(pcm)
+        self.assertEqual(len(encoded), 6)
+        self.assertEqual(encoded[0], 0xD5)  # standard positive zero in A-law
+        self.assertEqual(encoded[-1], 0x2A)  # standard min sample in A-law
+        # Odd byte length safely truncated
+        self.assertEqual(len(pcm16le_to_alaw(pcm + b"\x00")), 6)
+
+    def test_audio_worker_and_talk_offline_lifecycle(self) -> None:
+        worker = RTSPAudioWorker(AppConfig(password=""), "/usr/bin/true")
+        self.assertEqual(worker.status()["state"], "unconfigured")
+        worker.reconfigure(AppConfig(host="192.168.1.88", password="ok"))
+        self.assertEqual(worker.status()["state"], "idle")
+        worker.shutdown()
+        self.assertTrue(worker.is_shutdown())
+
+        cfg = AppConfig(host="192.168.1.88", password="ok")
+        talk = TwoWayAudioSession(cfg, HikISAPI(cfg))
+        self.assertFalse(talk.status()["active"])
+        with self.assertRaises(ValueError):
+            talk.push_audio(b"\xd5" * 16, fmt="alaw")
+        with self.assertRaises(ValueError):
+            talk.push_audio(b"", fmt="alaw")
+        with self.assertRaises(ValueError):
+            talk.push_audio(b"\x00\x01", fmt="mp3")
+        talk.shutdown()
+
+    def test_line_detection_parse_and_patch_preserves_no_xmlns(self) -> None:
+        sample = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<LineDetection><id>1</id><enabled>false</enabled>"
+            "<normalizedScreenSize><normalizedScreenWidth>1000</normalizedScreenWidth>"
+            "<normalizedScreenHeight>1000</normalizedScreenHeight></normalizedScreenSize>"
+            '<LineItemList size="1"><LineItem><id>1</id><enabled>false</enabled>'
+            "<sensitivityLevel>50</sensitivityLevel>"
+            "<directionSensitivity>any</directionSensitivity>"
+            "<CoordinatesList>"
+            "<Coordinates><positionX>0</positionX><positionY>1000</positionY></Coordinates>"
+            "<Coordinates><positionX>0</positionX><positionY>1000</positionY></Coordinates>"
+            "</CoordinatesList></LineItem></LineItemList></LineDetection>"
+        )
+        parsed = parse_line_detection_xml(ET.fromstring(sample))
+        self.assertFalse(parsed["enabled"])
+        self.assertFalse(parsed["items"][0]["configured"])
+
+        patched = patch_line_detection_xml(
+            sample,
+            {
+                "enabled": True,
+                "item_id": 1,
+                "item_enabled": True,
+                "sensitivity": 75,
+                "direction": "left-right",
+                "points": [{"x": 100, "y": 200}, {"x": 900, "y": 800}],
+            },
+        )
+        self.assertNotIn("ns0:", patched)
+        self.assertNotIn("xmlns=", patched)
+        parsed2 = parse_line_detection_xml(ET.fromstring(patched))
+        self.assertTrue(parsed2["enabled"])
+        it = parsed2["items"][0]
+        self.assertTrue(it["enabled"])
+        self.assertTrue(it["configured"])
+        self.assertEqual(it["sensitivity"], 75)
+        self.assertEqual(it["direction"], "left-right")
+        self.assertEqual(it["points"], [{"x": 100, "y": 200}, {"x": 900, "y": 800}])
+
+    def test_field_detection_parse_and_patch_preserves_xmlns(self) -> None:
+        sample = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<FieldDetection version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+            "<id>1</id><enabled>false</enabled>"
+            "<normalizedScreenSize><normalizedScreenWidth>1000</normalizedScreenWidth>"
+            "<normalizedScreenHeight>1000</normalizedScreenHeight></normalizedScreenSize>"
+            '<FieldDetectionRegionList size="1">'
+            '<FieldDetectionRegion version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+            "<id>1</id><enabled>false</enabled><sensitivityLevel>50</sensitivityLevel>"
+            "<timeThreshold>5</timeThreshold><RegionCoordinatesList></RegionCoordinatesList>"
+            "</FieldDetectionRegion></FieldDetectionRegionList></FieldDetection>"
+        )
+        pts = [
+            {"x": 100, "y": 100},
+            {"x": 500, "y": 100},
+            {"x": 500, "y": 600},
+            {"x": 100, "y": 600},
+        ]
+        patched = patch_field_detection_xml(
+            sample,
+            {
+                "enabled": True,
+                "region_id": 1,
+                "region_enabled": True,
+                "sensitivity": 60,
+                "time_threshold": 3,
+                "points": pts,
+            },
+        )
+        self.assertNotIn("ns0:", patched)
+        self.assertIn('xmlns="http://www.hikvision.com/ver20/XMLSchema"', patched)
+        parsed = parse_field_detection_xml(ET.fromstring(patched))
+        self.assertTrue(parsed["enabled"])
+        reg = parsed["regions"][0]
+        self.assertTrue(reg["configured"])
+        self.assertEqual(reg["time_threshold"], 3)
+        self.assertEqual(reg["points"], pts)
+
+        cleared = patch_field_detection_xml(patched, {"region_id": 1, "points": []})
+        self.assertFalse(parse_field_detection_xml(ET.fromstring(cleared))["regions"][0]["configured"])
+
+    def test_motion_grid_roundtrip_and_patch(self) -> None:
+        empty = "0" * 108
+        mat = decode_motion_grid(empty, rows=18, cols=22)
+        self.assertEqual(len(mat), 18)
+        self.assertEqual(len(mat[0]), 22)
+        self.assertEqual(encode_motion_grid(mat, rows=18, cols=22), empty)
+
+        rect_mat = motion_rect_to_grid(0, 0, 500, 500, rows=18, cols=22)
+        self.assertEqual(rect_mat[0][0], 1)
+        self.assertEqual(rect_mat[17][21], 0)
+        hex_str = encode_motion_grid(rect_mat, rows=18, cols=22)
+        self.assertEqual(len(hex_str), 108)
+        self.assertEqual(decode_motion_grid(hex_str, rows=18, cols=22), rect_mat)
+
+        sample = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<MotionDetection version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+            "<enabled>false</enabled>"
+            "<Grid><rowGranularity>18</rowGranularity><columnGranularity>22</columnGranularity></Grid>"
+            '<MotionDetectionLayout version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+            "<sensitivityLevel>0</sensitivityLevel>"
+            f"<layout><gridMap>{empty}</gridMap></layout>"
+            "</MotionDetectionLayout></MotionDetection>"
+        )
+        patched = patch_motion_detection_xml(
+            sample, {"enabled": True, "sensitivity": 60, "rect": {"x1": 0, "y1": 0, "x2": 500, "y2": 500}}
+        )
+        self.assertNotIn("ns0:", patched)
+        parsed = parse_motion_detection_xml(ET.fromstring(patched))
+        self.assertTrue(parsed["enabled"])
+        self.assertEqual(parsed["sensitivity"], 60)
+        self.assertGreater(parsed["active_cells"], 0)
+        self.assertEqual(parsed["grid_map"], hex_str)
+
+    def test_alert_auto_snapshot_with_cooldown(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_dir = Path(tmp) / "captures"
+            calls = []
+
+            def fake_cap():
+                calls.append(1)
+                return b"\xff\xd8\xff\xd9", "mock"
+
+            worker = AlertStreamWorker(
+                AppConfig(password="secret"),
+                capture_fn=fake_cap,
+                captures_dir=cap_dir,
+            )
+            st = worker.configure(auto_snapshot=True, cooldown_sec=60)
+            self.assertTrue(st["auto_snapshot"])
+            self.assertEqual(st["cooldown_sec"], 60)
+
+            ev1 = worker._record_event({"time": "10:00:00", "type": "VMD", "description": "m"})
+            ev2 = worker._record_event({"time": "10:00:01", "type": "VMD", "description": "m2"})
+            for _ in range(20):
+                if ev1.get("snapshot"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("snapshot", ev1)
+            self.assertNotIn("snapshot", ev2)
+            self.assertTrue((cap_dir / ev1["snapshot"]).exists())
+            self.assertEqual(ev1["id"], 1)
+            self.assertEqual(ev2["id"], 2)
+
+    def test_new_http_audio_talk_and_alert_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(password="dummy-secret", listen_host="127.0.0.1", listen_port=0)
+            app = AppState(
+                cfg,
+                "/usr/bin/true",
+                config_path=Path(tmp) / "config.local.json",
+                captures_dir=Path(tmp) / "captures",
+                recordings_dir=Path(tmp) / "recordings",
+            )
+            server = ConsoleServer(("127.0.0.1", 0), ConsoleHandler, app)
+            port = server.server_address[1]
+            app.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                def call(path, method="GET", body=None, headers=None):
+                    req = urllib.request.Request(
+                        base + path, data=body, method=method, headers=headers or {}
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=3.0) as resp:
+                            return resp.status, resp.read()
+                    except urllib.error.HTTPError as exc:
+                        return exc.code, exc.read()
+
+                code, raw = call("/api/audio/status")
+                self.assertEqual(code, 200)
+                data = json.loads(raw)
+                self.assertIn("listen", data)
+                self.assertIn("talk", data)
+
+                code, _ = call("/api/talk/stop", method="POST", body=b"{}")
+                self.assertEqual(code, 200)
+
+                # CSRF blocked
+                code, _ = call(
+                    "/api/talk/chunk?format=alaw",
+                    method="POST",
+                    body=b"\xd5\xd5",
+                    headers={"Origin": "https://evil.example"},
+                )
+                self.assertEqual(code, 403)
+
+                # Empty chunk rejected with 400
+                code, _ = call("/api/talk/chunk?format=alaw", method="POST", body=b"")
+                self.assertEqual(code, 400)
+
+                # Invalid format rejected with 400
+                code, _ = call("/api/talk/chunk?format=bad", method="POST", body=b"\xd5\xd5")
+                self.assertEqual(code, 400)
+
+                # Alert config update
+                code, raw = call(
+                    "/api/alerts/config",
+                    method="POST",
+                    body=json.dumps({"auto_snapshot": True, "cooldown_sec": 15}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(code, 200)
+                al = json.loads(raw)["alerts"]
+                self.assertTrue(al["auto_snapshot"])
+                self.assertEqual(al["cooldown_sec"], 15)
+            finally:
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

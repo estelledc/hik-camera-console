@@ -52,7 +52,89 @@
     timelapseRunning: false,
     alertsRunning: false,
     alertsPollCounter: 0,
+    lastAlertId: 0,
+    alertsInitialized: false,
+    listening: false,
+    talking: false,
+    audioStatus: null,
+    talkStatus: null,
+    talkCtx: null,
+    talkStream: null,
+    talkProc: null,
+    talkSampleBuf: [],
+    talkSendInFlight: false,
+    talkQueue: [],
+    zonesLoaded: false,
+    zones: { line: null, field: null, motion: null },
+    zoneDrawMode: false,
+    zoneDraftLine: null,
+    zoneDraftField: null,
+    zoneDraftMotion: null,
+    zoneClickPts: [],
+    mediaCache: { recordings: [], captures: [], recordings_bytes: 0, captures_bytes: 0 },
   };
+
+  function getRenderedVideoRect(containerRect) {
+    const imgEl = $("liveImg");
+    const nw = imgEl ? (imgEl.naturalWidth || 0) : 0;
+    const nh = imgEl ? (imgEl.naturalHeight || 0) : 0;
+    const cw = containerRect.width;
+    const ch = containerRect.height;
+    if (!nw || !nh || !cw || !ch) {
+      return { left: 0, top: 0, width: cw, height: ch };
+    }
+    const imgAspect = nw / nh;
+    const boxAspect = cw / ch;
+    if (imgAspect > boxAspect) {
+      const h = cw / imgAspect;
+      return { left: 0, top: (ch - h) / 2, width: cw, height: h };
+    }
+    const w = ch * imgAspect;
+    return { left: (cw - w) / 2, top: 0, width: w, height: ch };
+  }
+
+  function float32ToAlaw(samples, srcRate) {
+    const dstRate = 8000;
+    const ratio = srcRate / dstRate;
+    const outLen = Math.floor(samples.length / ratio);
+    const out = new Uint8Array(outLen);
+    const segEnd = [0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff];
+    for (let i = 0; i < outLen; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += samples[j];
+      let f = sum / (end - start);
+      if (f > 1) f = 1;
+      if (f < -1) f = -1;
+      let pcm = Math.round(f < 0 ? f * 32768 : f * 32767) >> 3;
+      let mask;
+      if (pcm >= 0) {
+        mask = 0xd5;
+      } else {
+        mask = 0x55;
+        pcm = -pcm - 1;
+      }
+      let seg = 8;
+      for (let s = 0; s < 8; s++) {
+        if (pcm <= segEnd[s]) {
+          seg = s;
+          break;
+        }
+      }
+      let aval;
+      if (seg >= 8) {
+        aval = 0x7f ^ mask;
+      } else {
+        aval = seg << 4;
+        if (seg < 2) aval |= (pcm >> 1) & 0x0f;
+        else aval |= (pcm >> seg) & 0x0f;
+        aval ^= mask;
+      }
+      out[i] = aval;
+    }
+    return out;
+  }
 
   function toast(msg, kind = "") {
     const el = document.createElement("div");
@@ -124,6 +206,9 @@
     });
     if (target === "media") {
       loadMedia();
+    } else if (target === "advanced") {
+      if (!state.capsLoaded && state.configured) loadCapabilitiesOverview();
+      if (!state.zonesLoaded && state.configured) loadSmartZones({ silent: true });
     } else if (target !== "ptz" && !state.capsLoaded && state.configured) {
       loadCapabilitiesOverview();
     }
@@ -405,6 +490,7 @@
         nextDelay = 2500;
       }
       applyWorkerUI(data.stream_worker, data.ptz_error || "", state.configured);
+      applyAudioLiveUI(data.audio_worker, data.talk);
       applyRecorderUI(data.recorder);
       applyTimelapseUI(data.timelapse);
       if (state.alertsRunning) {
@@ -562,6 +648,7 @@
   }
 
   function toggleFullscreen() {
+    if (state.box3dMode || state.zoneDrawMode) return;
     const vp = $("viewport");
     if (!document.fullscreenElement) {
       vp.requestFullscreen?.().catch(() => {});
@@ -681,7 +768,7 @@
     box.innerHTML = "";
     list.forEach((p) => {
       const seqTxt = (p.sequences || [])
-        .map((s) => `#${s.preset_id}(${s.delay}s)`)
+        .map((s) => `#${s.preset_id}(${s.speed ?? 15}/${s.delay}s)`)
         .join(" → ") || "空路径";
       const row = document.createElement("div");
       row.className = "preset-item";
@@ -701,7 +788,12 @@
         $("patrolIdInput").value = String(p.id);
         $("patrolNameInput").value = p.name || "";
         const seqs = p.sequences || [];
-        $("patrolPresetsInput").value = seqs.map((s) => s.preset_id).join(",");
+        const uniform = seqs.every(
+          (s) => s.speed === seqs[0].speed && s.delay === seqs[0].delay
+        );
+        $("patrolPresetsInput").value = uniform
+          ? seqs.map((s) => s.preset_id).join(",")
+          : seqs.map((s) => `${s.preset_id}@${s.speed ?? 15}/${s.delay ?? 15}`).join(",");
         if (seqs.length) {
           $("patrolSpeedInput").value = String(seqs[0].speed ?? 15);
           $("patrolDelayInput").value = String(seqs[0].delay ?? 15);
@@ -811,16 +903,51 @@
     });
   }
 
+  function applyMediaFilter() {
+    const sel = $("mediaDateFilter");
+    const dateVal = sel ? sel.value : "";
+    const recs = (state.mediaCache.recordings || []).filter(
+      (f) => !dateVal || String(f.mtime || "").startsWith(dateVal)
+    );
+    const caps = (state.mediaCache.captures || []).filter(
+      (f) => !dateVal || String(f.mtime || "").startsWith(dateVal)
+    );
+    const recBytes = recs.reduce((acc, f) => acc + Number(f.bytes || 0), 0);
+    const capBytes = caps.reduce((acc, f) => acc + Number(f.bytes || 0), 0);
+    $("recordingsTitle").textContent = `录像文件 (${recs.length} · ${formatBytes(recBytes)})`;
+    $("capturesTitle").textContent = `抓拍图片 (${caps.length} · ${formatBytes(capBytes)})`;
+    renderMediaList("recordingsList", recs, "recordings");
+    renderMediaList("capturesList", caps, "captures");
+  }
+
   async function loadMedia() {
     try {
       const data = await api("/api/media");
       applyRecorderUI(data.recorder);
       applyTimelapseUI(data.timelapse);
       $("diskInfoLine").textContent = `磁盘剩余：${formatBytes(data.disk_free_bytes)}`;
-      $("recordingsTitle").textContent = `录像文件 (${(data.recordings || []).length} · ${formatBytes(data.recordings_bytes)})`;
-      $("capturesTitle").textContent = `抓拍图片 (${(data.captures || []).length} · ${formatBytes(data.captures_bytes)})`;
-      renderMediaList("recordingsList", data.recordings, "recordings");
-      renderMediaList("capturesList", data.captures, "captures");
+      state.mediaCache = {
+        recordings: data.recordings || [],
+        captures: data.captures || [],
+      };
+      const dates = new Set();
+      state.mediaCache.recordings.forEach((f) => {
+        if (f.mtime && f.mtime.length >= 10) dates.add(f.mtime.slice(0, 10));
+      });
+      state.mediaCache.captures.forEach((f) => {
+        if (f.mtime && f.mtime.length >= 10) dates.add(f.mtime.slice(0, 10));
+      });
+      const sel = $("mediaDateFilter");
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">全部日期</option>';
+      [...dates].sort().reverse().forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d;
+        opt.textContent = d;
+        sel.appendChild(opt);
+      });
+      if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+      applyMediaFilter();
     } catch (err) {
       toast("加载媒体列表失败: " + err.message, "err");
     }
@@ -829,6 +956,14 @@
   function applyAlertsUI(al) {
     if (!al) return;
     state.alertsRunning = !!al.running;
+    const autoChk = $("alertAutoSnapChk");
+    const coolInp = $("alertCooldownInput");
+    if (autoChk && document.activeElement !== autoChk && al.auto_snapshot !== undefined) {
+      autoChk.checked = !!al.auto_snapshot;
+    }
+    if (coolInp && document.activeElement !== coolInp && al.cooldown_sec != null) {
+      coolInp.value = String(al.cooldown_sec);
+    }
     const btn = $("alertToggleBtn");
     const status = $("alertStatusText");
     if (al.running) {
@@ -844,17 +979,46 @@
     }
     const box = $("alertEventsList");
     const evs = al.events || [];
+    if (evs.length) {
+      const topId = Number(evs[0].id || 0);
+      if (state.alertsInitialized && topId > state.lastAlertId) {
+        const ev0 = evs[0];
+        toast(`告警: [${ev0.type}] ${ev0.description || ""}`, "err");
+        const vp = $("viewport");
+        vp.classList.add("alert-flash");
+        setTimeout(() => vp.classList.remove("alert-flash"), 900);
+      }
+      if (topId > state.lastAlertId) state.lastAlertId = topId;
+    }
+    state.alertsInitialized = true;
+
     if (!evs.length) {
       box.innerHTML = '<div class="empty-note">暂无告警事件记录。</div>';
       return;
     }
-    box.innerHTML = evs
-      .slice(0, 15)
-      .map(
-        (ev) =>
-          `<div class="mono-line"><b>${escapeHtml(ev.time)}</b> [${escapeHtml(ev.type)}] ${escapeHtml(ev.description)}</div>`
-      )
-      .join("");
+    box.innerHTML = "";
+    evs.slice(0, 15).forEach((ev) => {
+      const row = document.createElement("div");
+      row.className = "alert-row mono-line";
+      const txt = document.createElement("span");
+      txt.innerHTML = `<b>${escapeHtml(ev.time)}</b> [${escapeHtml(ev.type)}] ${escapeHtml(ev.description || "")}`;
+      row.appendChild(txt);
+      if (ev.snapshot) {
+        const btnSnap = document.createElement("button");
+        btnSnap.type = "button";
+        btnSnap.className = "alert-snap-link";
+        btnSnap.textContent = "抓拍";
+        btnSnap.addEventListener("click", () => {
+          openMediaModal(
+            ev.snapshot,
+            "image",
+            `/media/captures/${encodeURIComponent(ev.snapshot)}`
+          );
+        });
+        row.appendChild(btnSnap);
+      }
+      box.appendChild(row);
+    });
   }
 
   async function loadAlerts({ silent = false } = {}) {
@@ -898,6 +1062,411 @@
       $("audVolVal").textContent = String(tw.speaker_volume);
     }
     $("audCodec").textContent = tw.codec ? `${tw.codec} / ${tw.input_type || ""}` : "--";
+    if ($("audStreamChk")) {
+      $("audStreamChk").checked = !!data.stream_audio_enabled;
+    }
+    if ($("audStreamCodec")) {
+      $("audStreamCodec").textContent = data.stream_audio_codec || "--";
+    }
+  }
+
+  function applyAudioLiveUI(listenSt, talkSt) {
+    if (listenSt) state.audioStatus = listenSt;
+    if (talkSt) state.talkStatus = talkSt;
+    const parts = [];
+    if (state.listening) {
+      const ls = state.audioStatus || {};
+      if (ls.state === "streaming") parts.push("监听中");
+      else if (ls.state === "no_audio") parts.push(ls.error || "当前码流无音频轨");
+      else if (ls.state === "error") parts.push(`监听异常: ${ls.error || "重连中"}`);
+      else parts.push("正在连接音频流...");
+    } else {
+      parts.push("未开启监听");
+    }
+    if (state.talking) {
+      const ts = state.talkStatus || {};
+      parts.push(ts.connected ? `对讲中 (${formatBytes(ts.bytes_sent)})` : "对讲连接中...");
+    } else {
+      parts.push("未开启对讲");
+    }
+    const statusEl = $("audioLiveStatus");
+    if (statusEl) statusEl.textContent = parts.join(" / ");
+    $("listenBtn")?.classList.toggle("listening", state.listening);
+    $("cardListenBtn")?.classList.toggle("listening", state.listening);
+    if ($("cardListenBtn")) $("cardListenBtn").textContent = state.listening ? "停止监听" : "开启监听";
+    $("talkBtn")?.classList.toggle("talking", state.talking);
+    $("cardTalkBtn")?.classList.toggle("talking", state.talking);
+    if ($("cardTalkBtn")) $("cardTalkBtn").textContent = state.talking ? "停止对讲" : "开始对讲";
+  }
+
+  function stopListening() {
+    state.listening = false;
+    const aud = $("liveAudio");
+    if (aud) {
+      try {
+        aud.pause();
+        aud.removeAttribute("src");
+        aud.load();
+      } catch (_) {}
+    }
+    applyAudioLiveUI();
+  }
+
+  function toggleListening() {
+    if (!state.configured) {
+      toast("请先配置摄像头连接信息", "err");
+      return;
+    }
+    if (state.listening) {
+      stopListening();
+      toast("已停止声音监听", "");
+      return;
+    }
+    const aud = $("liveAudio");
+    aud.volume = Math.max(0, Math.min(1, Number($("listenVolRange")?.value ?? 80) / 100));
+    aud.src = `/stream.audio?t=${Date.now()}`;
+    state.listening = true;
+    applyAudioLiveUI();
+    aud.play().catch((err) => {
+      if (state.listening) {
+        toast("浏览器未能自动播放音频: " + err.message, "err");
+      }
+    });
+  }
+
+  async function flushTalkQueue() {
+    if (state.talkSendInFlight) return;
+    state.talkSendInFlight = true;
+    try {
+      while (state.talking && state.talkQueue.length) {
+        const chunk = state.talkQueue.shift();
+        await fetch("/api/talk/chunk?format=alaw", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: chunk,
+        });
+      }
+    } catch (_) {
+    } finally {
+      state.talkSendInFlight = false;
+    }
+  }
+
+  async function stopTalking({ notifyServer = true } = {}) {
+    const wasTalking = state.talking;
+    state.talking = false;
+    state.talkQueue = [];
+    state.talkSampleBuf = [];
+    try {
+      if (state.talkProc) {
+        state.talkProc.disconnect();
+        state.talkProc.onaudioprocess = null;
+      }
+    } catch (_) {}
+    state.talkProc = null;
+    try {
+      if (state.talkStream) {
+        state.talkStream.getTracks().forEach((t) => t.stop());
+      }
+    } catch (_) {}
+    state.talkStream = null;
+    try {
+      if (state.talkCtx && state.talkCtx.state !== "closed") {
+        await state.talkCtx.close();
+      }
+    } catch (_) {}
+    state.talkCtx = null;
+    applyAudioLiveUI();
+    if (notifyServer && wasTalking) {
+      try {
+        await api("/api/talk/stop", { method: "POST", body: "{}" });
+      } catch (_) {}
+    }
+  }
+
+  async function toggleTalking() {
+    if (state.talking) {
+      await stopTalking();
+      toast("已停止双向对讲", "");
+      return;
+    }
+    if (!state.configured) {
+      toast("请先配置摄像头连接信息", "err");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast("当前浏览器不支持麦克风采集（需 localhost 或 HTTPS）", "err");
+      return;
+    }
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      });
+      await api("/api/talk/start", { method: "POST", body: "{}" });
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      state.talkStream = stream;
+      state.talkCtx = ctx;
+      state.talkProc = proc;
+      state.talkSampleBuf = [];
+      state.talkQueue = [];
+      state.talking = true;
+      const chunkSamples = Math.max(800, Math.round(ctx.sampleRate * 0.2));
+      proc.onaudioprocess = (ev) => {
+        if (!state.talking) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        for (let i = 0; i < input.length; i++) state.talkSampleBuf.push(input[i]);
+        while (state.talkSampleBuf.length >= chunkSamples) {
+          const slice = state.talkSampleBuf.splice(0, chunkSamples);
+          const alaw = float32ToAlaw(slice, ctx.sampleRate);
+          if (state.talkQueue.length > 10) state.talkQueue.shift();
+          state.talkQueue.push(alaw);
+          flushTalkQueue();
+        }
+      };
+      src.connect(proc);
+      proc.connect(sink);
+      sink.connect(ctx.destination);
+      applyAudioLiveUI();
+      toast("已开启双向对讲，对着麦克风说话即可", "ok");
+    } catch (err) {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      await stopTalking({ notifyServer: true });
+      toast("开启对讲失败: " + err.message, "err");
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Interactive Smart Detection Zones (Line / Field / Motion Grid)
+  // ------------------------------------------------------------------
+
+  function syncZoneFormFromData() {
+    const mode = $("zoneModeSelect").value;
+    const slot = Number($("zoneSlotSelect").value || 1);
+    $("zoneSlotField").classList.toggle("hidden", mode === "motion");
+    $("zoneDirField").classList.toggle("hidden", mode !== "line");
+    $("zoneTimeField").classList.toggle("hidden", mode !== "field");
+    $("motionSelectAllBtn").classList.toggle("hidden", mode !== "motion");
+
+    if (mode === "line") {
+      const item = ((state.zones.line && state.zones.line.items) || []).find((x) => x.id === slot);
+      $("zoneSensInput").value = String(item ? item.sensitivity : 50);
+      $("zoneDirSelect").value = item ? item.direction : "any";
+      $("zoneRuleEnabledChk").checked = item ? !!item.enabled : true;
+      $("zoneHintText").textContent = "在画面上拖拽或依次点击 2 个端点即可绘制越界线，完成后点击「保存到摄像头」。";
+    } else if (mode === "field") {
+      const reg = ((state.zones.field && state.zones.field.regions) || []).find((x) => x.id === slot);
+      $("zoneSensInput").value = String(reg ? reg.sensitivity : 50);
+      $("zoneTimeInput").value = String(reg ? reg.time_threshold : 5);
+      $("zoneRuleEnabledChk").checked = reg ? !!reg.enabled : true;
+      $("zoneHintText").textContent = "在画面上拖拽框选矩形（自动生成 4 角），或依次点击 4 个顶点绘制多边形。";
+    } else {
+      const mot = state.zones.motion;
+      $("zoneSensInput").value = String(mot ? mot.sensitivity : 50);
+      $("zoneRuleEnabledChk").checked = mot ? !!mot.enabled : false;
+      $("zoneHintText").textContent = "点击或拖拽 18×22 网格涂选移动侦测区域，完成后点击「保存到摄像头」。";
+    }
+    renderZoneOverlay();
+  }
+
+  async function loadSmartZones({ silent = false } = {}) {
+    if (!state.configured) return;
+    try {
+      const data = await api("/api/smart/zones");
+      state.zonesLoaded = true;
+      state.zones = {
+        line: data.line || null,
+        field: data.field || null,
+        motion: data.motion || null,
+      };
+      if (data.line) $("smartLineChk").checked = !!data.line.enabled;
+      if (data.field) $("smartFieldChk").checked = !!data.field.enabled;
+      if (data.motion) $("evMotion").checked = !!data.motion.enabled;
+      syncZoneFormFromData();
+    } catch (err) {
+      if (!silent) toast("读取侦测区域失败: " + err.message, "err");
+    }
+  }
+
+  function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+    return el;
+  }
+
+  function renderZoneOverlay() {
+    const svg = $("zoneLayer");
+    if (!svg) return;
+    svg.innerHTML = "";
+    const show = $("showZonesChk")?.checked || state.zoneDrawMode;
+    svg.classList.toggle("editing", state.zoneDrawMode);
+    if (!show) return;
+
+    const r = svg.getBoundingClientRect();
+    const v = getRenderedVideoRect(r);
+    if (v.width <= 0 || v.height <= 0) return;
+
+    const toPx = (pt) => ({
+      x: v.left + (pt.x / 1000) * v.width,
+      y: v.top + (pt.y / 1000) * v.height,
+    });
+    const mode = $("zoneModeSelect").value;
+    const slot = Number($("zoneSlotSelect").value || 1);
+
+    // Motion grid
+    const mot = state.zoneDraftMotion && mode === "motion"
+      ? state.zoneDraftMotion
+      : (state.zones.motion && state.zones.motion.cells);
+    const shouldShowMotion = (state.zoneDrawMode && mode === "motion") || (state.zones.motion && state.zones.motion.enabled);
+    if (mot && shouldShowMotion) {
+      const rows = mot.length || 18;
+      const cols = (mot[0] && mot[0].length) || 22;
+      const cw = v.width / cols;
+      const ch = v.height / rows;
+      for (let ri = 0; ri < rows; ri++) {
+        for (let ci = 0; ci < cols; ci++) {
+          const active = !!(mot[ri] && mot[ri][ci]);
+          if (!active && !(state.zoneDrawMode && mode === "motion")) continue;
+          svg.appendChild(svgEl("rect", {
+            x: v.left + ci * cw,
+            y: v.top + ri * ch,
+            width: cw,
+            height: ch,
+            fill: active ? "rgba(239,68,68,0.28)" : "rgba(255,255,255,0.03)",
+            stroke: active ? "rgba(248,113,113,0.75)" : "rgba(255,255,255,0.12)",
+            "stroke-width": 1,
+          }));
+        }
+      }
+    }
+
+    // Field polygons
+    const regions = (state.zones.field && state.zones.field.regions) || [];
+    regions.forEach((reg) => {
+      const isDraft = state.zoneDrawMode && mode === "field" && reg.id === slot && state.zoneDraftField;
+      const pts = isDraft ? state.zoneDraftField : reg.points;
+      if (!pts || pts.length < 3) return;
+      const activeColor = reg.id === slot && mode === "field" ? "#f59e0b" : "#34d399";
+      const polyStr = pts.map((p) => {
+        const q = toPx(p);
+        return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+      }).join(" ");
+      svg.appendChild(svgEl("polygon", {
+        points: polyStr,
+        fill: reg.enabled || isDraft ? "rgba(245,158,11,0.18)" : "rgba(148,163,184,0.1)",
+        stroke: activeColor,
+        "stroke-width": reg.id === slot && mode === "field" ? 2.5 : 1.5,
+      }));
+      const p0 = toPx(pts[0]);
+      const lbl = svgEl("text", { x: p0.x + 5, y: p0.y + 14, fill: activeColor, "font-size": 12, "font-weight": 600 });
+      lbl.textContent = `F#${reg.id}`;
+      svg.appendChild(lbl);
+    });
+    if (state.zoneDrawMode && mode === "field" && state.zoneDraftField && state.zoneDraftField.length === 4) {
+      const polyStr = state.zoneDraftField.map((p) => {
+        const q = toPx(p);
+        return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+      }).join(" ");
+      svg.appendChild(svgEl("polygon", {
+        points: polyStr,
+        fill: "rgba(245,158,11,0.22)",
+        stroke: "#fbbf24",
+        "stroke-width": 2.5,
+      }));
+    }
+
+    // Line items
+    const items = (state.zones.line && state.zones.line.items) || [];
+    items.forEach((it) => {
+      const isDraft = state.zoneDrawMode && mode === "line" && it.id === slot && state.zoneDraftLine;
+      const pts = isDraft ? state.zoneDraftLine : (it.configured ? it.points : null);
+      if (!pts || pts.length < 2) return;
+      const p1 = toPx(pts[0]);
+      const p2 = toPx(pts[1]);
+      const color = it.id === slot && mode === "line" ? "#38bdf8" : "#60a5fa";
+      svg.appendChild(svgEl("line", {
+        x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
+        stroke: color,
+        "stroke-width": it.id === slot && mode === "line" ? 3 : 2,
+      }));
+      [p1, p2].forEach((p, idx) => {
+        svg.appendChild(svgEl("circle", { cx: p.x, cy: p.y, r: 4, fill: color }));
+        const t = svgEl("text", { x: p.x + 6, y: p.y - 6, fill: color, "font-size": 11, "font-weight": 600 });
+        t.textContent = idx === 0 ? `L#${it.id} A` : "B";
+        svg.appendChild(t);
+      });
+    });
+
+    // Click-in-progress vertices
+    if (state.zoneDrawMode && state.zoneClickPts.length) {
+      state.zoneClickPts.forEach((p, idx) => {
+        const q = toPx(p);
+        svg.appendChild(svgEl("circle", { cx: q.x, cy: q.y, r: 5, fill: "#fbbf24", stroke: "#000", "stroke-width": 1 }));
+        const t = svgEl("text", { x: q.x + 7, y: q.y - 6, fill: "#fbbf24", "font-size": 11 });
+        t.textContent = String(idx + 1);
+        svg.appendChild(t);
+      });
+      if (state.zoneClickPts.length >= 2) {
+        const ptsStr = state.zoneClickPts.map((p) => {
+          const q = toPx(p);
+          return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+        }).join(" ");
+        svg.appendChild(svgEl("polyline", {
+          points: ptsStr,
+          fill: "none",
+          stroke: "#fbbf24",
+          "stroke-width": 2,
+          "stroke-dasharray": "5,4",
+        }));
+      }
+    }
+  }
+
+  function enterZoneDrawMode() {
+    if (!state.configured) {
+      toast("请先配置摄像头连接信息", "err");
+      return;
+    }
+    if (state.box3dMode) {
+      state.box3dMode = false;
+      $("toggle3dBtn").classList.remove("active-toggle");
+      $("box3dLayer").classList.remove("on");
+    }
+    const mode = $("zoneModeSelect").value;
+    state.zoneDrawMode = true;
+    state.zoneClickPts = [];
+    if (mode === "motion") {
+      const existing = state.zones.motion && state.zones.motion.cells;
+      state.zoneDraftMotion = existing
+        ? existing.map((row) => row.slice())
+        : Array.from({ length: 18 }, () => Array(22).fill(0));
+    }
+    $("showZonesChk").checked = true;
+    $("drawBanner").classList.remove("hidden");
+    $("drawBannerText").textContent =
+      mode === "line"
+        ? "越界线绘制：在画面拖拽或点击 2 个端点"
+        : mode === "field"
+          ? "入侵框绘制：在画面拖拽矩形或依次点击 4 个顶点"
+          : "移动网格绘制：点击或拖拽涂选/擦除网格";
+    renderZoneOverlay();
+  }
+
+  function exitZoneDrawMode({ keepDraft = true } = {}) {
+    state.zoneDrawMode = false;
+    state.zoneClickPts = [];
+    if (!keepDraft) {
+      state.zoneDraftLine = null;
+      state.zoneDraftField = null;
+      state.zoneDraftMotion = null;
+    }
+    $("drawBanner").classList.add("hidden");
+    renderZoneOverlay();
   }
 
   async function loadCapabilitiesOverview() {
@@ -1061,26 +1630,7 @@
   (() => {
     const layer = $("box3dLayer");
     const rectEl = $("box3dRect");
-    const imgEl = $("liveImg");
     let startPt = null;
-
-    function getRenderedVideoRect(containerRect) {
-      const nw = imgEl.naturalWidth || 0;
-      const nh = imgEl.naturalHeight || 0;
-      const cw = containerRect.width;
-      const ch = containerRect.height;
-      if (!nw || !nh || !cw || !ch) {
-        return { left: 0, top: 0, width: cw, height: ch };
-      }
-      const imgAspect = nw / nh;
-      const boxAspect = cw / ch;
-      if (imgAspect > boxAspect) {
-        const h = cw / imgAspect;
-        return { left: 0, top: (ch - h) / 2, width: cw, height: h };
-      }
-      const w = ch * imgAspect;
-      return { left: (cw - w) / 2, top: 0, width: w, height: ch };
-    }
 
     layer.addEventListener("pointerdown", (e) => {
       if (!state.box3dMode) return;
@@ -1182,7 +1732,13 @@
   $("alertToggleBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
     try {
       const path = state.alertsRunning ? "/api/alerts/stop" : "/api/alerts/start";
-      const res = await api(path, { method: "POST", body: "{}" });
+      const payload = state.alertsRunning
+        ? {}
+        : {
+            auto_snapshot: $("alertAutoSnapChk").checked,
+            cooldown_sec: Number($("alertCooldownInput").value || 10),
+          };
+      const res = await api(path, { method: "POST", body: JSON.stringify(payload) });
       applyAlertsUI(res.alerts);
       toast(res.alerts.running ? "已开启实时告警监听" : "已停止实时告警监听", "ok");
     } catch (err) {
@@ -1190,12 +1746,253 @@
     }
   }));
 
+  const syncAlertConfig = async () => {
+    try {
+      const res = await api("/api/alerts/config", {
+        method: "POST",
+        body: JSON.stringify({
+          auto_snapshot: $("alertAutoSnapChk").checked,
+          cooldown_sec: Number($("alertCooldownInput").value || 10),
+        }),
+      });
+      applyAlertsUI(res.alerts);
+    } catch (_) {}
+  };
+  $("alertAutoSnapChk").addEventListener("change", syncAlertConfig);
+  $("alertCooldownInput").addEventListener("change", syncAlertConfig);
+
   $("alertClearBtn").addEventListener("click", async () => {
     try {
       const res = await api("/api/alerts/clear", { method: "POST", body: "{}" });
+      state.lastAlertId = 0;
       applyAlertsUI(res.alerts);
     } catch (_) {}
   });
+
+  $("mediaDateFilter").addEventListener("change", applyMediaFilter);
+  $("listenBtn").addEventListener("click", toggleListening);
+  $("cardListenBtn").addEventListener("click", toggleListening);
+  $("talkBtn").addEventListener("click", (e) => withBusy(e.currentTarget, toggleTalking));
+  $("cardTalkBtn").addEventListener("click", (e) => withBusy(e.currentTarget, toggleTalking));
+  $("listenVolRange").addEventListener("input", () => {
+    const val = Number($("listenVolRange").value);
+    $("listenVolVal").textContent = String(val);
+    $("liveAudio").volume = Math.max(0, Math.min(1, val / 100));
+  });
+  $("liveAudio").addEventListener("error", () => {
+    if (state.listening) {
+      toast("音频流连接失败（请确认已开启主码流封装音频）", "err");
+    }
+  });
+
+  // Smart Zone Editor Events
+  $("showZonesChk").addEventListener("change", async () => {
+    if ($("showZonesChk").checked && !state.zonesLoaded) {
+      await loadSmartZones();
+    }
+    renderZoneOverlay();
+  });
+  $("loadZonesBtn").addEventListener("click", (e) => withBusy(e.currentTarget, () => loadSmartZones()));
+  $("zoneModeSelect").addEventListener("change", () => {
+    if (state.zoneDrawMode) exitZoneDrawMode({ keepDraft: false });
+    syncZoneFormFromData();
+  });
+  $("zoneSlotSelect").addEventListener("change", () => {
+    state.zoneClickPts = [];
+    state.zoneDraftLine = null;
+    state.zoneDraftField = null;
+    syncZoneFormFromData();
+  });
+  $("startZoneDrawBtn").addEventListener("click", enterZoneDrawMode);
+  $("drawDoneBtn").addEventListener("click", () => exitZoneDrawMode({ keepDraft: true }));
+  $("drawCancelBtn").addEventListener("click", () => exitZoneDrawMode({ keepDraft: false }));
+  $("motionSelectAllBtn").addEventListener("click", () => {
+    state.zoneDraftMotion = Array.from({ length: 18 }, () => Array(22).fill(1));
+    $("showZonesChk").checked = true;
+    renderZoneOverlay();
+    toast("已全选移动侦测网格，点击「保存到摄像头」生效", "");
+  });
+  $("clearZoneBtn").addEventListener("click", () => {
+    const mode = $("zoneModeSelect").value;
+    state.zoneClickPts = [];
+    if (mode === "line") state.zoneDraftLine = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
+    else if (mode === "field") state.zoneDraftField = [];
+    else state.zoneDraftMotion = Array.from({ length: 18 }, () => Array(22).fill(0));
+    renderZoneOverlay();
+    toast("已清空草稿区域，点击「保存到摄像头」生效", "");
+  });
+  $("saveZoneBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+    const mode = $("zoneModeSelect").value;
+    const slot = Number($("zoneSlotSelect").value || 1);
+    const sens = Number($("zoneSensInput").value || 50);
+    const ruleOn = $("zoneRuleEnabledChk").checked;
+    try {
+      if (mode === "line") {
+        const body = {
+          enabled: $("smartLineChk").checked || ruleOn,
+          item_id: slot,
+          item_enabled: ruleOn,
+          sensitivity: sens,
+          direction: $("zoneDirSelect").value,
+        };
+        if (state.zoneDraftLine) body.points = state.zoneDraftLine;
+        const res = await api("/api/smart/line", { method: "POST", body: JSON.stringify(body) });
+        state.zones.line = res.line;
+        state.zoneDraftLine = null;
+        if (res.line) $("smartLineChk").checked = !!res.line.enabled;
+        toast(`已保存越界线 #${slot}`, "ok");
+      } else if (mode === "field") {
+        const body = {
+          enabled: $("smartFieldChk").checked || ruleOn,
+          region_id: slot,
+          region_enabled: ruleOn,
+          sensitivity: sens,
+          time_threshold: Number($("zoneTimeInput").value || 5),
+        };
+        if (state.zoneDraftField) body.points = state.zoneDraftField;
+        const res = await api("/api/smart/field", { method: "POST", body: JSON.stringify(body) });
+        state.zones.field = res.field;
+        state.zoneDraftField = null;
+        if (res.field) $("smartFieldChk").checked = !!res.field.enabled;
+        toast(`已保存入侵区域 #${slot}`, "ok");
+      } else {
+        const body = {
+          enabled: ruleOn,
+          sensitivity: sens,
+        };
+        if (state.zoneDraftMotion) body.cells = state.zoneDraftMotion;
+        const res = await api("/api/events/motion", { method: "POST", body: JSON.stringify(body) });
+        if (res.motion) state.zones.motion = res.motion;
+        state.zoneDraftMotion = null;
+        $("evMotion").checked = !!res.motion_enabled;
+        toast("已保存移动侦测网格", "ok");
+      }
+      exitZoneDrawMode({ keepDraft: false });
+    } catch (err) {
+      toast("保存侦测区域失败: " + err.message, "err");
+    }
+  }));
+
+  // SVG interactive drawing handlers
+  (() => {
+    const svg = $("zoneLayer");
+    let dragStart = null;
+    let paintVal = 1;
+
+    function normPtFromEvent(e) {
+      const r = svg.getBoundingClientRect();
+      const v = getRenderedVideoRect(r);
+      if (v.width <= 0 || v.height <= 0) return null;
+      const nx = Math.max(0, Math.min(1, (e.clientX - r.left - v.left) / v.width));
+      const ny = Math.max(0, Math.min(1, (e.clientY - r.top - v.top) / v.height));
+      return { x: Math.round(nx * 1000), y: Math.round(ny * 1000) };
+    }
+
+    function toggleCell(pt, forceVal) {
+      if (!state.zoneDraftMotion) {
+        const existing = state.zones.motion && state.zones.motion.cells;
+        state.zoneDraftMotion = existing
+          ? existing.map((row) => row.slice())
+          : Array.from({ length: 18 }, () => Array(22).fill(0));
+      }
+      const r = Math.max(0, Math.min(17, Math.floor((pt.y / 1000) * 18)));
+      const c = Math.max(0, Math.min(21, Math.floor((pt.x / 1000) * 22)));
+      state.zoneDraftMotion[r][c] = forceVal;
+      renderZoneOverlay();
+    }
+
+    svg.addEventListener("pointerdown", (e) => {
+      if (!state.zoneDrawMode) return;
+      const pt = normPtFromEvent(e);
+      if (!pt) return;
+      e.preventDefault();
+      svg.setPointerCapture?.(e.pointerId);
+      const mode = $("zoneModeSelect").value;
+      dragStart = pt;
+      if (mode === "motion") {
+        const existing = state.zoneDraftMotion;
+        const ri = Math.max(0, Math.min(17, Math.floor((pt.y / 1000) * 18)));
+        const ci = Math.max(0, Math.min(21, Math.floor((pt.x / 1000) * 22)));
+        paintVal = existing && existing[ri] && existing[ri][ci] ? 0 : 1;
+        toggleCell(pt, paintVal);
+      }
+    });
+
+    svg.addEventListener("pointermove", (e) => {
+      if (!state.zoneDrawMode || !dragStart) return;
+      const pt = normPtFromEvent(e);
+      if (!pt) return;
+      const mode = $("zoneModeSelect").value;
+      if (mode === "motion") {
+        toggleCell(pt, paintVal);
+      } else if (mode === "line") {
+        state.zoneDraftLine = [dragStart, pt];
+        renderZoneOverlay();
+      } else if (mode === "field") {
+        const dist = Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y);
+        if (dist > 25) {
+          const x1 = Math.min(dragStart.x, pt.x);
+          const x2 = Math.max(dragStart.x, pt.x);
+          const y1 = Math.min(dragStart.y, pt.y);
+          const y2 = Math.max(dragStart.y, pt.y);
+          state.zoneDraftField = [
+            { x: x1, y: y1 },
+            { x: x2, y: y1 },
+            { x: x2, y: y2 },
+            { x: x1, y: y2 },
+          ];
+          renderZoneOverlay();
+        }
+      }
+    });
+
+    svg.addEventListener("pointerup", (e) => {
+      if (!state.zoneDrawMode || !dragStart) return;
+      const pt = normPtFromEvent(e) || dragStart;
+      const start = dragStart;
+      dragStart = null;
+      const mode = $("zoneModeSelect").value;
+      if (mode === "motion") return;
+      const dist = Math.hypot(pt.x - start.x, pt.y - start.y);
+      if (dist > 25) {
+        if (mode === "line") {
+          state.zoneDraftLine = [start, pt];
+          state.zoneClickPts = [];
+          toast("越界线已绘制，点击「保存到摄像头」生效", "");
+        } else if (mode === "field") {
+          const x1 = Math.min(start.x, pt.x);
+          const x2 = Math.max(start.x, pt.x);
+          const y1 = Math.min(start.y, pt.y);
+          const y2 = Math.max(start.y, pt.y);
+          state.zoneDraftField = [
+            { x: x1, y: y1 },
+            { x: x2, y: y1 },
+            { x: x2, y: y2 },
+            { x: x1, y: y2 },
+          ];
+          state.zoneClickPts = [];
+          toast("入侵区域已绘制，点击「保存到摄像头」生效", "");
+        }
+        renderZoneOverlay();
+        return;
+      }
+      // Click-to-place vertices fallback
+      state.zoneClickPts.push(pt);
+      if (mode === "line" && state.zoneClickPts.length === 2) {
+        state.zoneDraftLine = state.zoneClickPts.slice(0, 2);
+        state.zoneClickPts = [];
+        toast("越界线已绘制，点击「保存到摄像头」生效", "");
+      } else if (mode === "field" && state.zoneClickPts.length === 4) {
+        state.zoneDraftField = state.zoneClickPts.slice(0, 4);
+        state.zoneClickPts = [];
+        toast("入侵区域已绘制，点击「保存到摄像头」生效", "");
+      }
+      renderZoneOverlay();
+    });
+  })();
+
+  window.addEventListener("resize", renderZoneOverlay);
+  $("liveImg").addEventListener("load", renderZoneOverlay);
 
   $("recordBtn").addEventListener("click", (e) => withBusy(e.currentTarget, toggleRecording));
   $("mediaRecBtn").addEventListener("click", (e) => withBusy(e.currentTarget, toggleRecording));
@@ -1232,12 +2029,21 @@
     const speed = Number($("patrolSpeedInput").value || 15);
     const delay = Number($("patrolDelayInput").value || 15);
     const rawSeq = $("patrolPresetsInput").value.trim();
-    const presetIds = rawSeq
+    const sequences = rawSeq
       .split(/[,，\s]+/)
-      .map((s) => Number(s))
-      .filter((n) => Number.isInteger(n) && n >= 1);
-    if (!presetIds.length) {
-      toast("请输入至少一个有效的预置位编号（逗号分隔）", "err");
+      .filter(Boolean)
+      .map((token) => {
+        const m = token.match(/^(\d+)(?:@(\d+)\/(\d+))?$/);
+        if (!m) return null;
+        return {
+          preset_id: Number(m[1]),
+          speed: m[2] ? Number(m[2]) : speed,
+          delay: m[3] ? Number(m[3]) : delay,
+        };
+      })
+      .filter((s) => s && Number.isInteger(s.preset_id) && s.preset_id >= 1);
+    if (!sequences.length) {
+      toast("请输入至少一个有效的预置位编号（如 1,2,3 或 1@15/20,2@30/10）", "err");
       return;
     }
     try {
@@ -1247,7 +2053,7 @@
           id,
           name,
           enabled: true,
-          sequences: presetIds.map((pid) => ({ preset_id: pid, speed, delay })),
+          sequences,
         }),
       });
       toast(`已保存巡航路径 #${id}`, "ok");
@@ -1286,6 +2092,7 @@
         body: JSON.stringify({
           audio_enabled: $("audEnabledChk").checked,
           two_way_enabled: $("audTwoWayChk").checked,
+          stream_audio_enabled: $("audStreamChk").checked,
           speaker_volume: Number($("audVolRange").value),
         }),
       });
@@ -1377,10 +2184,17 @@
   // Safety stop when window loses focus or hides; resume polling & stream on return
   window.addEventListener("blur", () => {
     if (state.moving) stopMove();
+    if (state.talking) stopTalking();
+  });
+  window.addEventListener("beforeunload", () => {
+    if (state.talking) {
+      navigator.sendBeacon?.("/api/talk/stop", "{}");
+    }
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       if (state.moving) stopMove();
+      if (state.talking) stopTalking();
       if (state.pollTimer) {
         clearTimeout(state.pollTimer);
         state.pollTimer = null;

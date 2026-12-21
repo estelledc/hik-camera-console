@@ -24,7 +24,13 @@ from .config import (
 from .xml_utils import (
     NS,
     parse_bool_caps_xml,
+    parse_field_detection_xml,
+    parse_line_detection_xml,
+    parse_motion_detection_xml,
     parse_xml,
+    patch_field_detection_xml,
+    patch_line_detection_xml,
+    patch_motion_detection_xml,
     redact,
     safe_bool_str,
     safe_enum,
@@ -804,6 +810,40 @@ class HikISAPI:
         except Exception:
             return False
 
+    def get_motion_detection(self) -> Dict[str, Any]:
+        _, root = self._get_xml(
+            f"/ISAPI/System/Video/inputs/channels/{self.channel}/motionDetection",
+            timeout=3.5,
+        )
+        return parse_motion_detection_xml(root)
+
+    def get_line_detection(self) -> Dict[str, Any]:
+        _, root = self._get_xml(
+            f"/ISAPI/Smart/LineDetection/{self.channel}",
+            timeout=3.5,
+        )
+        return parse_line_detection_xml(root)
+
+    def get_field_detection(self) -> Dict[str, Any]:
+        _, root = self._get_xml(
+            f"/ISAPI/Smart/FieldDetection/{self.channel}",
+            timeout=3.5,
+        )
+        return parse_field_detection_xml(root)
+
+    def get_smart_zones(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"line": None, "field": None, "motion": None}
+        for key, fn in (
+            ("line", self.get_line_detection),
+            ("field", self.get_field_detection),
+            ("motion", self.get_motion_detection),
+        ):
+            try:
+                result[key] = fn()
+            except Exception as exc:
+                result[f"{key}_error"] = redact(str(exc), self.password)
+        return result
+
     def get_parkaction(self) -> Dict[str, Any]:
         try:
             _, root = self._get_xml(
@@ -907,6 +947,18 @@ class HikISAPI:
                     "input_type": xml_tag_text(ch, "h:audioInputType"),
                     "speaker_volume": xml_tag_int(ch, "h:speakerVolume", 0),
                 }
+        except Exception:
+            pass
+        try:
+            _, root = self._get_xml(
+                f"/ISAPI/Streaming/channels/{self.channel}01", timeout=3.0
+            )
+            info["stream_audio_enabled"] = (
+                xml_tag_text(root, "h:Audio/h:enabled") == "true"
+            )
+            info["stream_audio_codec"] = xml_tag_text(
+                root, "h:Audio/h:audioCompressionType"
+            )
         except Exception:
             pass
         return info
@@ -1060,13 +1112,38 @@ class HikISAPI:
 
         return self.get_overlays()
 
-    def update_motion_detection(self, enabled: bool) -> Dict[str, Any]:
-        self._put_xml_field(
-            f"/ISAPI/System/Video/inputs/channels/{self.channel}/motionDetection",
-            "enabled",
-            safe_bool_str(enabled),
-        )
+    def update_motion_detection(
+        self,
+        enabled: Optional[bool] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        path = f"/ISAPI/System/Video/inputs/channels/{self.channel}/motionDetection"
+        if payload is not None and any(
+            k in payload for k in ("sensitivity", "grid_map", "cells", "rect")
+        ):
+            patch_data = dict(payload)
+            if enabled is not None:
+                patch_data["enabled"] = enabled
+            self._patch_xml(path, lambda txt: patch_motion_detection_xml(txt, patch_data))
+            motion = self.get_motion_detection()
+            return {"motion_enabled": motion["enabled"], "motion": motion}
+        flag = enabled if enabled is not None else bool((payload or {}).get("enabled", False))
+        self._put_xml_field(path, "enabled", safe_bool_str(flag))
         return {"motion_enabled": self.get_motion_enabled()}
+
+    def update_line_detection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._patch_xml(
+            f"/ISAPI/Smart/LineDetection/{self.channel}",
+            lambda txt: patch_line_detection_xml(txt, payload),
+        )
+        return self.get_line_detection()
+
+    def update_field_detection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._patch_xml(
+            f"/ISAPI/Smart/FieldDetection/{self.channel}",
+            lambda txt: patch_field_detection_xml(txt, payload),
+        )
+        return self.get_field_detection()
 
     def update_parkaction(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         def mutate_park(txt: str) -> str:
@@ -1122,6 +1199,20 @@ class HikISAPI:
 
             self._patch_xml(
                 f"/ISAPI/System/TwoWayAudio/channels/{self.channel}", mutate_two_way
+            )
+        if "stream_audio_enabled" in payload:
+            allowed = allowed_streams_for_channel(self.channel)
+            sid = str(payload.get("stream_id", f"{self.channel}01"))
+            if sid not in allowed:
+                sid = f"{self.channel}01"
+            self._patch_xml(
+                f"/ISAPI/Streaming/channels/{sid}",
+                lambda txt: set_xml_tag_text(
+                    txt,
+                    "enabled",
+                    safe_bool_str(payload["stream_audio_enabled"]),
+                    after_marker="<Audio",
+                ),
             )
         return self.get_audio_info()
 

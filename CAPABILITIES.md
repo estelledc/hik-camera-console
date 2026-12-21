@@ -11,10 +11,10 @@
 | 绝对定位 | `POST /api/ptz/absolute` | 通过 | 目标 `(45.0°, 15.0°, 2.0×)` 实测精确命中 |
 | 预置位创建/调用/删除 | `/api/ptz/preset/{set,goto,id}` | 通过 | 使用临时位 `299` 完整闭环测试并已删除 |
 | 内置预置位保护 | `94` 写入/删除 | 通过 | 均返回 `400` 拦截，保护生效 |
-| 巡航路径（Patrols） | `GET /ISAPI/PTZCtrl/channels/1/patrols` | 可读（当前为空） | 最多 `8` 条；未在控制台接入 UI |
+| 巡航路径（Patrols） | `GET /ISAPI/PTZCtrl/channels/1/patrols` | 可读（已接入 UI） | 最多 `8` 条；控制台支持创建、编辑回填、单点速度/停留配置、启停与删除 |
 | 守望动作（ParkAction） | `GET /ISAPI/PTZCtrl/channels/1/parkaction` | 可读 | 默认**已开启**：空闲 `5` 后回到预置位 `32` |
 | 花样扫描（Patterns） | `GET /ISAPI/PTZCtrl/channels/1/patterns` | 不支持 | `maxPatternNum = 0` |
-| 3D 定位 / 限位 | `capabilities` 声明支持 | 能力支持 | `/limit` 直接 GET 返回 `403` |
+| 3D 定位 / 限位 | `capabilities` 声明支持 | 已接入 UI | 3D 框选支持非 16:9 黑边修正；`/limit` 直接 GET 返回 `403` |
 
 ### 内置 16 个特殊指令预置位（禁止覆盖/删除）
 `34` 回到零点、`35–38` / `102–105` 巡航扫描 1–8、`39` 白天模式、`40` 黑夜模式、`45` 一键巡航、`92` 设置手动限位、`93` 确认手动限位、`94` 远程重启（高危）、`95` 主菜单。
@@ -56,16 +56,16 @@
 | --- | --- | --- | --- |
 | OSD 叠加 | `/ISAPI/System/Video/inputs/channels/1/overlays` | 通过 | 通道名叠加开关可写并已恢复（时间叠加默认开启） |
 | 隐私遮蔽 | `/ISAPI/System/Video/inputs/channels/1/privacyMask` | 通过 | 总开关可写并已恢复 |
-| 移动侦测 | `/ISAPI/System/Video/inputs/channels/1/motionDetection` | 通过 | 开关可写并已恢复 |
+| 移动侦测 | `/ISAPI/System/Video/inputs/channels/1/motionDetection` | 通过（已接入网格编辑） | 开关与 18×22 网格区域可配置（实时告警监听可手动开启并联动抓拍） |
 | 遮挡报警 | `/ISAPI/System/Video/inputs/channels/1/tamperDetection` | **部分（未生效）** | `PUT` 返回 200 但回读仍为 `false`（可能需要先配置检测区域） |
-| 越界/区域入侵/音频异常/ROI | `/ISAPI/Smart/capabilities` + `LineDetection` / `FieldDetection` | 能力支持、可读 | 当前不支持人脸/人员/徘徊/停车/遗留物等 |
+| 越界/区域入侵/音频异常/ROI | `/ISAPI/Smart/capabilities` + `LineDetection` / `FieldDetection` | 已接入区域绘制与开关 | 支持在实时画面绘制越界线与 4 顶点入侵框；不支持人脸/人员/徘徊/停车/遗留物等 |
 
-## 5. 音频、系统状态与存储（只读核查）
+## 5. 音频、系统状态与存储（已接入监听/对讲与本地录像）
 
-- **音频采集**：`/ISAPI/System/Audio/channels`（`id=1`，`enabled=true`）
-- **双向对讲**：`/ISAPI/System/TwoWayAudio/channels`（`G.711alaw`，`MicIn`，音量 `32`，`enabled=false`）
+- **音频采集**：`/ISAPI/System/Audio/channels`（`id=1`，`enabled=true`）；主码流 `/ISAPI/Streaming/channels/101` 默认 `<Audio><enabled>false</enabled>`，控制台已提供「主码流封装音频 (101)」开关及 `/stream.audio` 浏览器实时监听。
+- **双向对讲**：`/ISAPI/System/TwoWayAudio/channels`（`G.711alaw`，`MicIn`，音量 `32`，`enabled=false`）；控制台已对接 `/open`、chunked `/audioData`、`/close` 与浏览器麦克风采集。
 - **系统状态**：`/ISAPI/System/status` 可读实时 CPU、内存与运行时长
-- **存储与录像**：`/ISAPI/ContentMgmt/Storage`、`record/tracks` 可读（当前无 HDD/SD 卡）
+- **存储与录像**：`/ISAPI/ContentMgmt/Storage`、`record/tracks` 可读（当前无 HDD/SD 卡）；控制台支持本地 `ffmpeg -c:v copy` 分片 MP4 无损录像、定时抓拍、日期筛选与磁盘保护。
 
 ## 6. 明确返回 `403 Forbidden` 的路径（后续跳过）
 

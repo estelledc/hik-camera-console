@@ -34,11 +34,14 @@
       </select>
       <button class="btn" id="toggleHudBtn" title="开关画面准星">准星</button>
       <button class="btn" id="toggle3dBtn" title="开启后在画面拖拽框选进行 3D 定位放大">3D框选</button>
+      <button class="btn" id="listenBtn" title="开启/关闭实时声音监听（需先在进阶→音频开启主码流音频封装）">监听</button>
+      <button class="btn" id="talkBtn" title="开启/关闭双向语音对讲（使用电脑麦克风）">对讲</button>
       <button class="btn" id="recordBtn" title="本地无损录制 MP4 到 recordings/">● 录像</button>
       <button class="btn" id="restartStreamBtn" title="重启视频流">重连</button>
       <button class="btn" id="downloadSnapBtn" title="下载抓拍图片">下载抓拍</button>
       <button class="btn btn-primary" id="saveSnapBtn" title="保存高清抓拍到 captures/ (快捷键 P)">抓拍保存</button>
       <button class="btn" id="fullscreenBtn" title="切换全屏">全屏</button>
+      <audio id="liveAudio" preload="none"></audio>
     </div>
   </header>
 
@@ -47,7 +50,13 @@
       <div class="viewport" id="viewport">
         <img id="liveImg" src="/stream.mjpg" alt="实时画面" draggable="false">
         <div class="crosshair" id="crosshair"></div>
+        <svg class="zone-layer" id="zoneLayer" aria-hidden="true"></svg>
         <div class="box3d-layer" id="box3dLayer"><div class="box3d-rect" id="box3dRect"></div></div>
+        <div class="draw-banner hidden" id="drawBanner">
+          <span id="drawBannerText">绘制模式</span>
+          <button type="button" class="btn btn-sm btn-primary" id="drawDoneBtn">完成绘制</button>
+          <button type="button" class="btn btn-sm" id="drawCancelBtn">取消</button>
+        </div>
         <div class="hud-bottom">
           <span class="hud-chip" id="hudPose">P: --°  T: --°  Z: --×</span>
           <span class="hud-chip" id="hudFps">-- FPS</span>
@@ -312,8 +321,8 @@
             </div>
           </div>
           <div class="field spaced-sm">
-            <label for="patrolPresetsInput">预置位序列（逗号分隔，如 1,2,3）</label>
-            <input class="ctrl" id="patrolPresetsInput" type="text" placeholder="1,2,3">
+            <label for="patrolPresetsInput">预置位序列（1,2,3 或 1@15/20,2@30/10，即 编号@速度/停留秒）</label>
+            <input class="ctrl" id="patrolPresetsInput" type="text" placeholder="1,2,3 或 1@15/20,2@30/10">
           </div>
           <button type="button" class="btn btn-primary btn-block" id="savePatrolBtn">保存巡航路径</button>
           <div class="preset-list spaced-sm" id="patrolList">
@@ -323,14 +332,70 @@
 
         <section class="card">
           <div class="card-header">
-            <span class="card-title">智能分析开关</span>
+            <span class="card-title">智能分析与侦测区域</span>
           </div>
           <div class="ctrl-row">
             <label class="toggle"><input type="checkbox" id="smartLineChk"> 越界侦测 (Line)</label>
             <label class="toggle"><input type="checkbox" id="smartFieldChk"> 区域入侵 (Field)</label>
           </div>
           <button type="button" class="btn btn-primary btn-block" id="applySmartBtn">应用智能侦测开关</button>
+
+          <div class="sub-head">画面侦测区域编辑</div>
+          <div class="ctrl-row">
+            <label class="toggle"><input type="checkbox" id="showZonesChk"> 画面显示侦测区域</label>
+            <button type="button" class="btn btn-sm" id="loadZonesBtn">刷新区域</button>
+          </div>
+          <div class="abs-grid cols-2">
+            <div class="field">
+              <label for="zoneModeSelect">区域类型</label>
+              <select class="ctrl" id="zoneModeSelect" style="width:100%">
+                <option value="line">越界线 (Line)</option>
+                <option value="field">入侵框 (Field)</option>
+                <option value="motion">移动网格 (Motion)</option>
+              </select>
+            </div>
+            <div class="field" id="zoneSlotField">
+              <label for="zoneSlotSelect">规则编号</label>
+              <select class="ctrl" id="zoneSlotSelect" style="width:100%">
+                <option value="1">#1</option>
+                <option value="2">#2</option>
+                <option value="3">#3</option>
+                <option value="4">#4</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="zoneSensInput">灵敏度 (1–100)</label>
+              <input class="ctrl" id="zoneSensInput" type="number" min="0" max="100" value="50">
+            </div>
+            <div class="field" id="zoneDirField">
+              <label for="zoneDirSelect">越界方向</label>
+              <select class="ctrl" id="zoneDirSelect" style="width:100%">
+                <option value="any">双向 (any)</option>
+                <option value="left-right">A → B (left-right)</option>
+                <option value="right-left">B → A (right-left)</option>
+              </select>
+            </div>
+            <div class="field hidden" id="zoneTimeField">
+              <label for="zoneTimeInput">滞留阈值 (1–10s)</label>
+              <input class="ctrl" id="zoneTimeInput" type="number" min="1" max="10" value="5">
+            </div>
+          </div>
+          <div class="ctrl-row" id="zoneItemEnableRow">
+            <label class="toggle"><input type="checkbox" id="zoneRuleEnabledChk" checked> 启用该条规则 / 移动侦测</label>
+          </div>
+          <div class="zone-btn-row">
+            <button type="button" class="btn btn-sm" id="startZoneDrawBtn">在画面绘制</button>
+            <button type="button" class="btn btn-sm hidden" id="motionSelectAllBtn">全选</button>
+            <button type="button" class="btn btn-sm" id="clearZoneBtn">清除区域</button>
+            <button type="button" class="btn btn-sm btn-primary" id="saveZoneBtn">保存到摄像头</button>
+          </div>
+          <div class="note-inline spaced-sm" id="zoneHintText">点击「在画面绘制」后，在实时视频上拖拽/点击即可绘制并保存。</div>
+
           <div class="sub-head">实时告警监听（按需手动开启）</div>
+          <div class="ctrl-row">
+            <label class="toggle"><input type="checkbox" id="alertAutoSnapChk"> 告警自动抓拍</label>
+            <span class="note-inline">冷却 <input class="ctrl" id="alertCooldownInput" type="number" min="3" max="300" value="10" style="width:56px;height:26px"> 秒</span>
+          </div>
           <div class="ctrl-row">
             <span class="note-inline" id="alertStatusText">未开启</span>
             <div class="preset-actions">
@@ -351,6 +416,10 @@
             <label class="toggle"><input type="checkbox" id="audEnabledChk"> 音频采集</label>
             <label class="toggle"><input type="checkbox" id="audTwoWayChk"> 双向对讲</label>
           </div>
+          <div class="ctrl-row">
+            <label class="toggle"><input type="checkbox" id="audStreamChk"> 主码流封装音频 (101)</label>
+            <span class="note-inline" id="audStreamCodec">--</span>
+          </div>
           <div class="slider-row">
             <label for="audVolRange">扬声器音量</label>
             <input type="range" id="audVolRange" min="0" max="100" value="32">
@@ -360,6 +429,18 @@
             <dt>编码 / 输入</dt><dd id="audCodec">--</dd>
           </dl>
           <button type="button" class="btn btn-primary btn-block" id="applyAudioBtn">应用音频设置</button>
+
+          <div class="sub-head">浏览器实时监听 &amp; 语音对讲</div>
+          <div class="slider-row">
+            <label for="listenVolRange">监听音量</label>
+            <input type="range" id="listenVolRange" min="0" max="100" value="80">
+            <span class="val" id="listenVolVal">80</span>
+          </div>
+          <div class="zone-btn-row">
+            <button type="button" class="btn btn-sm" id="cardListenBtn">开启监听</button>
+            <button type="button" class="btn btn-sm" id="cardTalkBtn">开始对讲</button>
+          </div>
+          <div class="note-inline spaced-sm" id="audioLiveStatus">未开启监听 / 未开启对讲</div>
         </section>
 
         <section class="card">
@@ -418,6 +499,9 @@
           <div class="card-header">
             <span class="card-title" id="recordingsTitle">录像文件</span>
             <div class="preset-actions">
+              <select class="ctrl" id="mediaDateFilter" style="height:27px;font-size:11px" title="按日期筛选媒体">
+                <option value="">全部日期</option>
+              </select>
               <button type="button" class="btn btn-sm" id="refreshMediaBtn">刷新</button>
               <button type="button" class="btn btn-sm btn-danger" id="clearRecordingsBtn">清空</button>
             </div>
