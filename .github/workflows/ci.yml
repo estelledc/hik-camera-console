@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Bytecode syntax check
+        run: python3 -m py_compile server.py hikctl.py camera_console/*.py tests/test_console.py
+
+      - name: Run offline unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Smoke test CLI self-discovery & version
+        run: |
+          python3 hikctl.py --version
+          python3 hikctl.py commands > /dev/null
+
+      - name: Shell script syntax check
+        run: bash -n start.sh
+
+      - name: Frontend JS syntax check
+        run: node --check static/app.js

@@ -25,7 +25,7 @@
 | --- | --- | --- | --- |
 | 高清抓拍 | `GET /api/snapshot` | 通过 | `image/jpeg`，`65,891 B` |
 | 抓拍保存到本地 | `POST /api/snapshot/save` | 通过 | `source=isapi_101`，`66,041 B`（测试文件已清理） |
-| 主码流 `101` | `1280×720 H.264` | 通过 | 首帧 `62ms`，约 `25.8 fps`（配置 `2048 kbps`） |
+| 主码流 `101` | `1280×720` ~ `1920×1080` (`H.264` / `H.265`) | 通过 | 首帧 `62ms`，约 `25.8 fps`；已支持 `/api/stream/video` 动态读取硬件上限与一键画质档位切换 |
 | 均衡码流 `103` | `704×576 H.264` | 通过 | 切换首帧约 `6.2s`，约 `19.1 fps`（配置 `6144 kbps`） |
 | 流畅码流 `102` | `352×288 H.264` | 通过（切换慢） | 从 `103` 切换冷启动 > 8s，稳定后 `26.6 fps`（配置 `6144 kbps`） |
 | 码流重启 | `POST /api/stream/restart` | 通过 | `101` 重启恢复约 `5.6s` |
@@ -70,3 +70,10 @@
 ## 6. 明确返回 `403 Forbidden` 的路径（后续跳过）
 
 `/ISAPI/System/Network/ports`、`/ISAPI/System/Network/wireless`、`/ISAPI/Streaming/capabilities`、`/ISAPI/Image/channels/1/supplementLight`、`/ISAPI/PTZCtrl/channels/1/homeposition`、`/ISAPI/PTZCtrl/channels/1/PTZOSDCfg`、`/ISAPI/PTZCtrl/channels/1/onepushfoucs/status`、`/ISAPI/PTZCtrl/channels/1/limit`、`/ISAPI/PTZCtrl/channels/1/prioritize`、`/ISAPI/PTZCtrl/channels/1/focus`、`/ISAPI/PTZCtrl/channels/1/iris`。
+
+## 7. 环境注意事项与兼容说明
+
+- **ONVIF 未开启**：实测设备 `/onvif/device_service` 无响应，本控制台基于标准 **ISAPI + RTSP** 工作，无需开启 ONVIF。
+- **代理 / TUN 网卡共存**：本机开启 TUN/代理网卡时，ISAPI 请求强制绕过 HTTP 代理，SADP 组播自动通过 `IP_BOUND_IF` 绑定物理网卡。
+- **特殊字符密码**：密码包含 `@`、`:` 等字符时，RTSP URL 已自动进行 URL 编码，错误日志通过 `redact()` 同时脱敏明文与 URL 编码形式。
+- **命令行全能力驱动**：上述所有已接入接口均可通过 `hikctl.py` / `./start.sh ctl` 以结构化 JSON 调用（运行 `./hikctl.py commands --pretty` 查看完整命令与安全级别清单）。

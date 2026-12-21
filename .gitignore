@@ -6,4 +6,11 @@ recordings/
 server.log
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
 .DS_Store

@@ -1,151 +1,236 @@
-# 海康球机本地控制台 (`hik-camera-console`)
+# Hikvision Camera Console (`hik-camera-console`)
 
-面向 macOS（Apple Silicon）的海康威视 `DS-2DC2204IW-DE3/W` 局域网轻量控制台。无需 Windows「海康交付助手」或老旧浏览器插件，直接通过 **RTSP → `ffmpeg` MJPEG** 低延迟预览画面，通过 **ISAPI（HTTP Digest）** 控制云台、变焦与预置位。
+[![CI](https://github.com/estelledc/hik-camera-console/actions/workflows/ci.yml/badge.svg)](https://github.com/estelledc/hik-camera-console/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776ab.svg)](pyproject.toml)
+[![Dependencies: Zero](https://img.shields.io/badge/Python%20Deps-Zero%20(stdlib%20only)-10b981.svg)](pyproject.toml)
 
-## 目录结构
+**English** | [简体中文](README_CN.md)
 
-| 文件 | 说明 |
-| --- | --- |
-| `server.py` | 零第三方依赖的启动入口（仅调用 `camera_console.http_api.main`） |
-| `camera_console/config.py` | 配置数据结构 `AppConfig`、原子持久化（`0600`）、环境变量覆盖与 `ffmpeg` 探测 |
-| `camera_console/discovery.py` | 局域网设备发现（SADP 组播 + macOS `IP_BOUND_IF` 物理网卡绑定 + ARP 回退） |
-| `camera_console/xml_utils.py` | XML 解析/打补丁、参数校验与凭证脱敏 `redact()` |
-| `camera_console/isapi.py` | 线程安全 ISAPI 客户端（直连绕过代理、Digest 认证、PTZ 急停、图像/叠加/事件/守望接口） |
-| `camera_console/worker.py` | `RTSPMjpegWorker` 单例 `ffmpeg` 拉流、断流超时看门狗与 MJPEG 广播 |
-| `camera_console/audio.py` | `RTSPAudioWorker` 实时声音监听广播、纯 Python G.711 A-law 编码与 `TwoWayAudioSession` 双向对讲 |
-| `camera_console/media.py` | 无损 MP4 录像（`-c:v copy` 分片防断电损坏）、定时抓拍、告警监听联动抓拍与安全媒体管理 |
-| `camera_console/http_api.py` | 本地 HTTP 服务、路由分发、运行期重配置、Range 媒体播放、CSRF 校验与静态资源托管 |
-| `index.html` | 控制台页面骨架（无外部 CDN） |
-| `static/style.css` | 暗色主题样式 |
-| `static/app.js` | 前端交互、快捷键与官方能力面板逻辑 |
-| `tests/test_console.py` | 纯标准库离线单元测试 |
-| `start.sh` | 一键启动/停止/重启/状态脚本 |
-| `config.local.json` | 本地设备连接配置（含密码，权限 `0600`，已在 `.gitignore` 中忽略） |
-| `config.example.json` | 脱敏配置模板 |
-| `captures/` | 点击「抓拍保存」或「定时抓拍」后写入的 JPEG 目录（自动创建，已忽略） |
-| `recordings/` | 点击「录像」后无损录制的分片 MP4 目录（自动创建，已忽略） |
-| `AGENTS.md` | 供后续 AI Agent 开发时遵守的约束与验证规范 |
+A lightweight, **zero-third-party-dependency** local Web Console and **agent-ready JSON CLI** for Hikvision PTZ / IP cameras on **macOS** and **Linux**.
 
-## 快速启动
+Skip legacy Windows tools and broken browser plugins: preview live video directly in any modern browser via **RTSP → `ffmpeg` MJPEG**, and control PTZ, presets, patrols, video encoding, audio, smart detection zones, recording, and alerts via **Hikvision ISAPI (HTTP Digest)** — 100% locally on your LAN.
+
+---
+
+## Highlights
+
+- **Zero Python Dependencies & Zero External CDNs**: Pure Python 3.9+ standard library backend + self-contained dark broadcast Web UI. The only external dependency is `ffmpeg`.
+- **Low-Latency Shared Video Fan-Out**: A single `RTSPMjpegWorker` `ffmpeg` process broadcasts the freshest frame to all open tabs (avoiding overloading older cameras), with TCP `NODELAY`, a 12-second stall watchdog, and 15-second idle auto-stop.
+- **One-Click Stream Quality & Hardware Encoding Control**: Query `/ISAPI/Streaming/channels/{id}/capabilities` and switch quality tiers (`ultra1080`, `fine1080_265`, `hd1080_264`, `hd960`, `std720`, `eco720`), custom resolution/codec (`H.264`/`H.265`)/FPS/CBR/VBR bitrate, and MJPEG preview quality `Q`.
+- **Full PTZ, Presets, Patrols & 3D Box Zoom**: Hold/step directional pad, keyboard shortcuts, optical zoom, absolute `(azimuth, elevation, zoom)` positioning, drag-to-zoom 3D box (with letterbox correction), 8 patrol paths, park action, and protected built-in command presets.
+- **Live Audio Monitoring & Two-Way Talk**: Shared `/stream.audio` browser listener (auto MP3/WAV) plus pure-Python **ITU-T G.711 A-law** encoder for browser microphone talkback and CLI audio file playback (`hikctl talk play`).
+- **Interactive Smart Detection Zones & Real-Time Alerts**: Draw Line Crossing (2-point), Intrusion Field (4-vertex polygon), and 18×22 Motion Detection grids directly over the live video feed, plus opt-in ISAPI `alertStream` monitoring with auto-snapshot cooldown.
+- **Lossless Local Recording & Timelapse**: `-c:v copy` fragmented MP4 recording (safe against sudden power loss) with optional segmentation, 500 MB free-disk guard, HTTP `Range` in-browser playback, and periodic timelapse capture.
+- **VPN/TUN-Resilient LAN Discovery**: SADP multicast (`239.255.255.250:37020`) bound to physical interfaces via macOS `IP_BOUND_IF` (skipping `utun*`) + ARP fallback, and proxy-bypassed ISAPI requests.
+- **Agent-Ready JSON CLI (`hikctl`)**: 50+ structured JSON subcommands with machine-readable self-discovery (`hikctl commands`) for scripts and AI agents.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Python 3.9+** (pre-installed on macOS and most Linux distributions)
+- **`ffmpeg`** (e.g. `brew install ffmpeg` on macOS, `sudo apt install ffmpeg` on Debian/Ubuntu, or point `HIK_FFMPEG` to a binary)
+
+### Launch the Web Console
 
 ```bash
+git clone https://github.com/estelledc/hik-camera-console.git
+cd hik-camera-console
+
+# Start the server and open http://127.0.0.1:8765 in your browser
 ./start.sh
-# 仅启动服务、不自动打开浏览器：
-./start.sh --no-open
-# 后台常驻运行（日志写入 server.log）：
-./start.sh --daemon --no-open
-# 环境自检 / 扫描局域网摄像头：
-./start.sh doctor
-./start.sh discover
-# 可选：安装/卸载 macOS 开机自启（LaunchAgent，需手动执行）：
-./start.sh install-autostart
-./start.sh uninstall-autostart
-# 查看状态 / 停止 / 重启：
-./start.sh status
-./start.sh stop
-./start.sh restart --no-open
-# 或直接运行：
-python3 server.py
 ```
 
-默认访问地址：<http://127.0.0.1:8765>
+No pre-configuration is required: if `config.local.json` does not exist yet, the console boots cleanly and switches to the **Device (设备)** tab so you can click **Scan LAN (扫描局域网)**, enter your camera password, and save (atomically persisted to `config.local.json` with `0600` permissions).
 
-也可通过环境变量覆盖 `config.local.json`：
+### Service Management Commands
 
-`HIK_HOST`、`HIK_HTTP_PORT`、`HIK_RTSP_PORT`、`HIK_USER`、`HIK_PASSWORD`、`HIK_CHANNEL`、`HIK_LISTEN_HOST`、`HIK_PORT`、`HIK_STREAM`、`HIK_MJPEG_QUALITY`、`HIK_MAC`、`HIK_FFMPEG`。
+```bash
+./start.sh --no-open                  # Run in foreground without opening a browser
+./start.sh --daemon --no-open         # Run in background (logs to server.log)
+./start.sh status                     # Check running status & PID
+./start.sh stop                       # Stop running server
+./start.sh restart --daemon --no-open # Restart background service
+./start.sh doctor                     # Inspect Python, ffmpeg, config perms & status
+./start.sh discover                   # Scan LAN for Hikvision cameras (SADP + ARP)
+./start.sh ctl <args...>              # Invoke the hikctl JSON CLI
+./start.sh install-autostart          # (macOS) Install LaunchAgent auto-start
+./start.sh uninstall-autostart        # (macOS) Remove LaunchAgent auto-start
+```
 
-## 迁移到新设备 & 断网/断电恢复指南
+Default URL: <http://127.0.0.1:8765>
 
-1. **换到新电脑 / 新环境**：
-   - 只需安装 `Python 3.9+`（macOS 自带）与 `ffmpeg`（如 `brew install ffmpeg` 或放在 `~/.local/bin/ffmpeg`，也可用 `HIK_FFMPEG` 指定路径）。
-   - 即使没有提前创建 `config.local.json`，直接运行 `./start.sh` 也能正常启动并自动切到浏览器「**设备**」面板；点击「**扫描局域网**」填入设备 IP，输入密码并保存即可（自动以 `0600` 权限写入 `config.local.json`）。
-   - 运行 `./start.sh doctor` 可一键检查 Python、`ffmpeg`、RTSP 超时参数、配置权限与运行状态。
-2. **断电 / 断网 / 路由器重启后恢复**：
-   - **IP 未变**：后端 `ffmpeg` 已启用 RTSP I/O 超时 + 12 秒无帧看门狗自动重连，前端断线恢复后会自动重新加载设备信息、预置位和实时画面，无需刷新页面。
-   - **DHCP 导致 IP 变化**：在浏览器「**设备**」面板点击「**扫描局域网**」（或在终端运行 `./start.sh discover`），系统会通过绑定物理网卡的 SADP 组播与 ARP 表自动定位设备（已记录 MAC 时会高亮标记原设备），点击「填入」→「保存配置并立即重连」即可无缝恢复，无需重启服务。
-   - **本机开启了代理 / TUN 网卡**：ISAPI 请求已强制绕过系统/环境变量 HTTP 代理，SADP 扫描会自动跳过 `utun*` 并绑定物理网卡。
+### Configuration & Environment Variables
 
-## 已实测设备信息
+Copy `config.example.json` to `config.local.json` (optional; the UI creates it automatically with `0600` permissions), or override any setting via environment variables:
 
-- **型号**：`DS-2DC2204IW-DE3/W`（200 万像素 4 倍光学变焦室内迷你球机）
-- **固件**：`V5.4.22 build 170303`
-- **网络**：支持 DHCP（建议在路由器按 MAC 做静态 IP 绑定；断电/换网后可用「扫描局域网」或 `./start.sh discover` 自动找回）
-- **开放端口**：`80`（HTTP / ISAPI）、`554`（RTSP）、`8000`（SDK）；`443` / `8443` 关闭
-- **码流**：
-  - `101`：H.264 `1280×720`（主码流，高清）
-  - `103`：H.264 `704×576`（均衡）
-  - `102`：H.264 `352×288`（流畅）
-- **PTZ 能力（ISAPI 原始单位为 1/10 度或 1/10 倍）**：
-  - 水平 `azimuth`：`0–3600`（`0°–360°`）
-  - 俯仰 `elevation`：`0–900`（`0°–90°`）
-  - 光学变焦 `absoluteZoom`：`10–40`（`1.0×–4.0×`）
-  - 连续速度 `pan / tilt / zoom`：`-100..100`
-  - 最大预置位 `300`，巡航 `8` 条
-- **已知环境特征**：
-  - `/onvif/device_service` 无响应/超时（可能未开启 ONVIF），当前方案走 ISAPI + RTSP。
-  - `V5.4.22` 旧版 Web 后台依赖传统插件，现代 Mac 浏览器无法免插件预览实时画面。
-  - 若本机启用了 TUN/代理网卡（如 `utun4`），普通的 SADP 组播探测（`239.255.255.250:37020`）需通过 `IP_BOUND_IF` 绑定物理网卡（如 `en1`）才能发现设备。
-  - 相机 `NetIF 1` 上报 `10Mbps / half duplex`，若画面卡顿可检查网线与交换机/路由器端口。
-  - 密码包含 `@` 时，在 RTSP URL 中必须编码为 `%40`（`server.py` 已自动处理）。
+| Environment Variable | Config Field | Default | Description |
+| --- | --- | --- | --- |
+| `HIK_HOST` | `host` | `192.168.1.64` | Camera LAN IP or hostname |
+| `HIK_HTTP_PORT` | `http_port` | `80` | Camera HTTP / ISAPI port |
+| `HIK_RTSP_PORT` | `rtsp_port` | `554` | Camera RTSP port |
+| `HIK_USER` | `username` | `admin` | Camera username |
+| `HIK_PASSWORD` | `password` | *(empty)* | Camera password (URL-encoded automatically for RTSP) |
+| `HIK_CHANNEL` | `channel` | `1` | Camera channel index (`1–64`) |
+| `HIK_LISTEN_HOST` | `listen_host` | `127.0.0.1` | Local HTTP bind address (keep loopback for safety) |
+| `HIK_PORT` | `listen_port` | `8765` | Local HTTP listen port |
+| `HIK_STREAM` | `default_stream` | `101` | Default RTSP stream (`101`/`103`/`102`) |
+| `HIK_MJPEG_QUALITY` | `mjpeg_quality` | `4` | `ffmpeg -q:v` MJPEG quality (`1` best – `15` smallest) |
+| `HIK_MAC` | `mac` | *(empty)* | Saved camera MAC for highlighting during DHCP recovery |
+| `HIK_FFMPEG` | — | auto-detect | Explicit path to `ffmpeg` executable |
 
-## 本地 HTTP API 一览
+---
 
-| 方法 | 路径 | 说明 |
+## Agent-Ready JSON CLI (`hikctl`)
+
+Every capability of the console is also exposed through `hikctl.py` (or `./start.sh ctl`), outputting structured JSON on stdout (and JSON errors on stderr with exit code `1` or `2`):
+
+```bash
+# Discover all commands & safety levels (read / write / destructive)
+./hikctl.py commands --pretty
+
+# Read-only status, device info, and LAN scan
+./hikctl.py status --pretty
+./hikctl.py info --pretty
+./hikctl.py discover --pretty
+
+# Update camera password safely without exposing it in shell history
+printf '%s\n' "$CAMERA_PASS" | ./hikctl.py config set --host 192.168.1.64 --password-stdin
+
+# PTZ control (defaults to safe 400ms jog; --direct mode also guarantees stop before exit)
+./hikctl.py ptz move --pan 30 --duration-ms 400
+./hikctl.py ptz goto --az 90 --el 15 --zoom 2.0
+./hikctl.py ptz stop
+
+# Presets & patrols (preset 94 reboot is blocked unless --confirm-reboot is passed)
+./hikctl.py preset list --pretty
+./hikctl.py preset goto 1
+./hikctl.py patrol save 1 --name "Entry Patrol" --presets 1,2@20/15
+
+# Stream quality presets & encoding control
+./hikctl.py stream quality get --pretty
+./hikctl.py stream quality preset fine1080_265
+
+# High-res snapshot, lossless MP4 recording, timelapse & two-way audio playback
+./hikctl.py snapshot save --out ./latest.jpg
+./hikctl.py record start --segment-sec 900
+./hikctl.py record stop
+./hikctl.py talk play ./announcement.wav
+```
+
+Pass `--direct` for stateless ISAPI/SADP commands when the background web server is not running.
+
+---
+
+## Keyboard Shortcuts (Web UI)
+
+| Shortcut | Action |
+| --- | --- |
+| `↑` `↓` `←` `→` or `W` `A` `S` `D` | Pan / Tilt (Hold or Step mode) |
+| `+` / `-` or `E` / `Q` | Optical Zoom In / Out |
+| `Space` | Emergency PTZ Stop |
+| `P` | Save HD Snapshot to `captures/` |
+| `B` | Collapse / Expand Inspector Sidebar |
+| Double-click video | Toggle Fullscreen |
+| `Esc` | Close Modal / Cancel 3D Box or Zone Drawing |
+
+---
+
+## Architecture & Project Structure
+
+```mermaid
+flowchart LR
+  Browser["Browser Web UI\n(index.html + static/*)"] <-->|"HTTP JSON / MJPEG / Audio"| Server["camera_console.http_api\n(127.0.0.1:8765)"]
+  CLI["hikctl.py\n(Agent JSON CLI)"] <-->|"HTTP JSON or --direct"| Server
+  Server --> ISAPI["HikISAPI\n(Thread-local Digest + Auto-Stop)"]
+  Server --> Video["RTSPMjpegWorker\n(Single ffmpeg fan-out)"]
+  Server --> Audio["RTSPAudioWorker &\nTwoWayAudioSession"]
+  Server --> Media["RTSPRecorder / Timelapse /\nAlertStreamWorker"]
+  Server --> Disc["Discovery\n(SADP IP_BOUND_IF + ARP)"]
+  ISAPI <-->|"HTTP Digest (Port 80)"| Cam["Hikvision Camera\n(ISAPI + RTSP)"]
+  Video <-->|"RTSP TCP (Port 554)"| Cam
+  Audio <-->|"RTSP / ISAPI G.711 A-law"| Cam
+  Media <-->|"RTSP copy / ISAPI alertStream"| Cam
+  Disc -.->|"UDP 239.255.255.250:37020"| Cam
+```
+
+| Path | Purpose |
+| --- | --- |
+| `server.py` | Zero-dependency HTTP console entrypoint |
+| `hikctl.py` | Zero-dependency agent-ready JSON CLI entrypoint |
+| `camera_console/config.py` | `AppConfig`, `QUALITY_PRESETS`, `0600` atomic save, env overrides, `ffmpeg` probing |
+| `camera_console/discovery.py` | SADP multicast discovery (macOS `IP_BOUND_IF` physical NIC binding) + ARP fallback |
+| `camera_console/xml_utils.py` | ISAPI XML parsing/patching, motion grid hex codec, validation, and `redact()` |
+| `camera_console/isapi.py` | Thread-safe ISAPI client (per-thread Digest openers, proxy bypass, PTZ safety stop) |
+| `camera_console/worker.py` | Shared `RTSPMjpegWorker` with low-delay `ffmpeg` flags and stall watchdog |
+| `camera_console/audio.py` | `RTSPAudioWorker`, pure-Python G.711 A-law encoder, and `TwoWayAudioSession` |
+| `camera_console/media.py` | Lossless fragmented MP4 recorder, timelapse scheduler, and `AlertStreamWorker` |
+| `camera_console/http_api.py` | Local HTTP router, CSRF/Host guard, Range media server, and static file handler |
+| `camera_console/cli.py` | Full `hikctl` CLI parser and HTTP/`--direct` dispatcher |
+| `index.html`, `static/` | Offline dark-themed broadcast console UI (zero external CDNs) |
+| `tests/test_console.py` | Stdlib-only offline unit test suite |
+| `start.sh` | Lifecycle management script (`start`/`stop`/`restart`/`status`/`doctor`/`discover`/`ctl`) |
+
+---
+
+## Local HTTP API Summary
+
+| Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/` | 控制台前端页面（每次请求直接读取 `index.html`） |
-| `GET` | `/static/*` | 控制台静态资源（`style.css` / `app.js`，实时从磁盘读取，无缓存） |
-| `GET` | `/stream.mjpg` | 共享 `ffmpeg` 进程输出的 MJPEG 实时流 |
-| `GET` | `/stream.audio` | 共享 `ffmpeg` 进程输出的低延迟音频监听流（MP3/WAV） |
-| `GET` | `/api/audio/status` | 实时监听与双向对讲状态 |
-| `GET` | `/api/smart/zones` | 读取越界线、入侵区域与移动侦测 18×22 网格坐标 |
-| `GET` | `/api/health` | 轻量健康检查（不请求摄像头，仅返回本地服务与流状态） |
-| `GET` | `/api/config` | 读取当前非敏感连接配置（永不返回密码） |
-| `POST` | `/api/config` | 更新连接配置、以 `0600` 权限持久化到 `config.local.json` 并立即生效 |
-| `GET` | `/api/discover` | 通过 SADP 组播与 ARP 回退扫描局域网海康设备 |
-| `GET` | `/api/info` | 设备信息、PTZ 能力与当前状态、码流列表、流状态 |
-| `GET` | `/api/status` | 轻量轮询（PTZ 坐标、FPS、帧龄、观看端数量） |
-| `GET` | `/api/presets` | 预置位列表（区分 `user_presets` 与 `special_presets`） |
-| `GET` | `/api/patrols` | 巡航路径列表（含预置位序列、速度与停留时间） |
-| `GET` | `/api/media` | 抓拍图片与本地录像列表、录像与定时抓拍实时状态 |
-| `GET` | `/media/{captures,recordings}/{file}` | 安全预览/播放（支持 HTTP Range）或下载媒体文件 |
-| `DELETE` | `/api/media/{captures,recordings}/{file}` | 删除指定抓拍或已停止的录像文件 |
-| `GET` | `/api/capabilities/overview` | 官方能力总览（系统、时间、网络、图像、叠加、守望、事件、音频、存储、403 清单） |
-| `GET` | `/api/snapshot` | 抓拍高清 JPEG（加 `?download=1` 触发下载） |
-| `POST` | `/api/snapshot/save` | 将当前高清抓拍写入 `captures/` |
-| `POST` | `/api/record/{start,stop}` | 启动/停止本地无损 MP4 录像（支持分段与 500 MB 磁盘保护） |
-| `POST` | `/api/timelapse/{start,stop}` | 启动/停止定时抓拍（`5–3600` 秒间隔） |
-| `POST` | `/api/media/clear` | 按需清空 `captures` 或已停止的 `recordings` 文件 |
-| `GET` | `/api/alerts` | 读取实时告警监听状态与最近告警事件 |
-| `POST` | `/api/alerts/{start,stop,clear,config}` | 开启/停止实时告警事件流监听、清空记录或配置告警自动抓拍冷却 |
-| `POST` | `/api/talk/{start,stop,chunk}` | 开启/停止双向对讲会话并推送 G.711 A-law / PCM16LE 音频块 |
-| `POST` | `/api/smart/{line,field}` | 更新越界侦测线或区域入侵 4 顶点多边形与规则参数 |
-| `POST` | `/api/ptz/continuous` | `{pan, tilt, zoom, duration_ms?}` 连续或点动控制 |
-| `POST` | `/api/ptz/stop` | 立即停止云台运动并取消自动急停定时器 |
-| `POST` | `/api/ptz/absolute` | `{azimuth_deg, elevation_deg, zoom_x}` 绝对定位 |
-| `POST` | `/api/ptz/3d` | `{start_x, start_y, end_x, end_y}` 画面 3D 框选定位放大 |
-| `POST` | `/api/ptz/preset/goto` | `{id}` 调用预置位（`1–300`） |
-| `POST` | `/api/ptz/preset/set` | `{id, name}` 保存当前位置为自定义预置位（禁止覆盖内置指令） |
-| `DELETE` | `/api/ptz/preset/{id}` | 删除自定义预置位（禁止删除内置指令） |
-| `POST` | `/api/ptz/patrol/{save,start,stop}` | 保存/启动/停止巡航路径（`1–8`） |
-| `DELETE` | `/api/ptz/patrol/{id}` | 删除巡航路径 |
-| `POST` | `/api/ptz/parkaction` | 更新空闲守望动作配置 |
-| `POST` | `/api/image` | 更新图像与光学参数（仅回读图像子配置） |
-| `POST` | `/api/overlays` | 更新时间/星期/通道名 OSD 与隐私遮蔽开关 |
-| `POST` | `/api/events/motion` | 更新移动侦测开关、灵敏度与 18×22 网格区域 |
-| `POST` | `/api/events/smart` | 更新越界侦测与区域入侵开关 |
-| `POST` | `/api/audio` | 更新音频采集、双向对讲开关、主码流音频封装与扬声器音量 |
-| `POST` | `/api/system/time/sync` | 一键将本机当前时间同步到摄像头 |
-| `POST` | `/api/stream` | `{stream_id}` 切换码流（`101`/`103`/`102`） |
-| `POST` | `/api/stream/restart` | 重启 `ffmpeg` 拉流子进程 |
+| `GET` | `/`, `/static/*` | Web console HTML/CSS/JS (read live from disk) |
+| `GET` | `/stream.mjpg`, `/stream.audio` | Shared low-latency MJPEG video and MP3/WAV audio streams |
+| `GET` | `/api/health`, `/api/status`, `/api/info` | Local health, live telemetry/PTZ polling, and device metadata |
+| `GET` / `POST` | `/api/config` | Read non-sensitive config (no password) / persist `0600` config & reconnect |
+| `GET` | `/api/discover` | Scan LAN for Hikvision cameras (SADP + ARP) |
+| `GET` | `/api/capabilities/overview` | Full overview (system, time, network, image, overlays, patrols, smart, audio, storage) |
+| `POST` | `/api/ptz/{continuous,stop,absolute,3d}` | PTZ movement, emergency stop, absolute positioning, and 3D box zoom |
+| `GET` / `POST` / `DELETE` | `/api/presets`, `/api/ptz/preset/{goto,set,id}` | Preset listing, recall, save, and delete (protects built-in special presets) |
+| `GET` / `POST` / `DELETE` | `/api/patrols`, `/api/ptz/patrol/{save,start,stop,id}` | Manage and run patrol paths (`1–8`) |
+| `POST` | `/api/ptz/parkaction` | Configure idle park action |
+| `GET` / `POST` | `/api/stream/video`, `/api/stream`, `/api/stream/restart` | Query/update stream encoding & quality presets, switch stream, or restart `ffmpeg` |
+| `POST` | `/api/image`, `/api/overlays`, `/api/system/time/sync` | Adjust image/optical settings, OSD/privacy masks, and sync host clock |
+| `GET` / `POST` | `/api/smart/zones`, `/api/smart/{line,field}`, `/api/events/{motion,smart}` | Read and edit Line, Field, and 18×22 Motion zones & toggles |
+| `GET` / `POST` | `/api/alerts`, `/api/alerts/{start,stop,clear,config}` | Opt-in real-time ISAPI alert stream listener & auto-snapshot cooldown |
+| `GET` / `POST` | `/api/audio/status`, `/api/audio`, `/api/talk/{start,stop,chunk}` | Audio settings, live listener status, and two-way G.711 A-law / PCM16LE talkback |
+| `GET` / `POST` / `DELETE` | `/api/snapshot`, `/api/snapshot/save`, `/api/record/*`, `/api/timelapse/*`, `/api/media*`, `/media/*` | HD snapshots, lossless MP4 recording, timelapse, Range playback & safe cleanup |
 
-## 架构要点
+---
 
-- `RTSPMjpegWorker`：维护**唯一** `ffmpeg` 拉流子进程，通过 `Condition` 将最新 JPEG 帧广播给所有打开的浏览器标签页，避免老球机多路并发过载；最后一个观看端断开 15 秒后自动停流。
-- `HikISAPI`：使用线程锁串行化 Digest 认证请求，并在 `401` 时自动重建 `OpenerDirector` 处理 nonce 过期；连续移动自带 **8 秒自动急停定时器**。
-- 前端快捷键：`↑↓←→` / `WASD` 控制方向、`+ / -` 或 `E / Q` 变焦、`Space` 急停、`P` 抓拍保存、双击画面全屏。
+## Security & Hardware Safety
 
-## 后续可扩展方向
+- **Loopback-only by default** (`127.0.0.1:8765`), with `Origin` CSRF validation, `Host` DNS-rebinding rejection, and standard security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`).
+- **Strict credential redaction**: `config.local.json` is written atomically with `0600` permissions, ignored by git, never returned by `/api/config`, and redacted from all error strings and `ffmpeg` stderr logs.
+- **PTZ & built-in preset guards**: 8-second continuous-motion auto-stop watchdog, blur/tab-hide auto-stop, and write/delete protection on Hikvision's 16 built-in command presets (plus explicit confirmation for preset `94` remote reboot).
 
-- fMP4 / WebRTC 进一步降低视频带宽与 CPU 占用
-- 多设备管理（在同一控制台切换多台海康摄像头）
-- 打包为 macOS 菜单栏应用或通过 `./start.sh install-autostart` 启用 LaunchAgent 常驻服务
+See [SECURITY.md](SECURITY.md) for full details.
+
+---
+
+## Hardware Compatibility
+
+Primarily tested on **Hikvision `DS-2DC2204IW-DE3/W`** (firmware `V5.4.22`), and designed around standard **Hikvision ISAPI v2.0 + RTSP** endpoints so it works broadly across Hikvision PTZ domes and IP cameras (non-PTZ models simply ignore PTZ controls while retaining preview, stream quality, image, OSD, smart zones, alerts, audio, and recording).
+
+See [CAPABILITIES.md](CAPABILITIES.md) for the full 53-endpoint hardware test report and troubleshooting notes (DHCP recovery, TUN/proxy coexistence, 10 Mbps half-duplex links, special characters in passwords).
+
+---
+
+## Development & Testing
+
+```bash
+# Syntax checks
+python3 -m py_compile server.py hikctl.py camera_console/*.py tests/test_console.py
+bash -n start.sh
+node --check static/app.js
+
+# Offline stdlib unit tests (no camera hardware required)
+python3 -m unittest discover -s tests -v
+```
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+[MIT License](LICENSE) © 2026 Jason Xun
