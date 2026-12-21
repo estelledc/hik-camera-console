@@ -59,8 +59,14 @@ is_console_pid() {
 }
 
 get_listen_pids() {
-  local raw_pids
-  raw_pids="$(lsof -t -iTCP:"$PORT" -sTCP:LISTEN -n -P 2>/dev/null || true)"
+  local raw_pids=""
+  if command -v lsof >/dev/null 2>&1; then
+    raw_pids="$(lsof -t -iTCP:"$PORT" -sTCP:LISTEN -n -P 2>/dev/null || true)"
+  elif command -v ss >/dev/null 2>&1; then
+    raw_pids="$(ss -tlnp "sport = :${PORT}" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | sort -u || true)"
+  elif command -v fuser >/dev/null 2>&1; then
+    raw_pids="$(fuser "${PORT}/tcp" 2>/dev/null | tr ' ' '\n' | awk '/^[0-9]+$/' || true)"
+  fi
   if [[ -z "$raw_pids" ]]; then
     return 0
   fi
@@ -381,6 +387,10 @@ case "$ACTION" in
   discover)
     cmd_discover
     ;;
+  ctl)
+    shift || true
+    exec python3 "$DIR/hikctl.py" "$@"
+    ;;
   install-autostart)
     cmd_install_autostart
     ;;
@@ -388,11 +398,11 @@ case "$ACTION" in
     cmd_uninstall_autostart
     ;;
   -h|--help)
-    echo "用法: $0 [start|stop|restart|status|doctor|discover|install-autostart|uninstall-autostart] [--no-open] [--daemon|-d]"
+    echo "用法: $0 [start|stop|restart|status|doctor|discover|ctl|install-autostart|uninstall-autostart] [--no-open] [--daemon|-d]"
     ;;
   *)
     echo "未知子命令: $ACTION" >&2
-    echo "用法: $0 [start|stop|restart|status|doctor|discover|install-autostart|uninstall-autostart] [--no-open] [--daemon|-d]" >&2
+    echo "用法: $0 [start|stop|restart|status|doctor|discover|ctl|install-autostart|uninstall-autostart] [--no-open] [--daemon|-d]" >&2
     exit 2
     ;;
 esac

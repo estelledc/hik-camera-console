@@ -77,11 +77,18 @@ class AppState:
         )
         self.audio_worker = RTSPAudioWorker(cfg, ffmpeg_bin)
         self.talk = TwoWayAudioSession(cfg, self.isapi)
+        self.enforce_host_check = cfg.listen_host in (
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        )
         self.allowed_hosts = {
             f"127.0.0.1:{cfg.listen_port}",
             f"localhost:{cfg.listen_port}",
             f"[::1]:{cfg.listen_port}",
         }
+        if cfg.listen_port == 80:
+            self.allowed_hosts.update({"127.0.0.1", "localhost", "[::1]"})
         if cfg.listen_host not in ("0.0.0.0", "::", "127.0.0.1", "localhost", "::1"):
             self.allowed_hosts.add(f"{cfg.listen_host}:{cfg.listen_port}")
 
@@ -127,18 +134,30 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {fmt % args}\n")
 
     def _check_origin(self) -> bool:
+        allowed = {h.lower() for h in self.server.app.allowed_hosts}
+        if self.server.app.enforce_host_check:
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            if req_host and req_host not in allowed:
+                self._send_json(
+                    {"ok": False, "error": "Forbidden host"}, status=HTTPStatus.FORBIDDEN
+                )
+                return False
         origin = self.headers.get("Origin")
         if not origin:
             return True
         parsed = urllib.parse.urlparse(origin)
         host = parsed.netloc.lower()
-        allowed = {h.lower() for h in self.server.app.allowed_hosts}
         if host in allowed:
             return True
         self._send_json(
             {"ok": False, "error": "Forbidden origin"}, status=HTTPStatus.FORBIDDEN
         )
         return False
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
 
     def _send_bytes(
         self,
@@ -150,6 +169,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         if extra_headers:
             for key, val in extra_headers.items():
                 self.send_header(key, val)
@@ -225,6 +245,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 )
             return
 
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            return
+
         if path.startswith("/static/"):
             self._serve_static(path[len("/static/") :])
             return
@@ -269,6 +295,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "/api/alerts": self._get_alerts,
             "/api/audio/status": self._get_audio_status,
             "/api/smart/zones": self._get_smart_zones,
+            "/api/stream/video": self._get_stream_video,
             "/api/capabilities/overview": self._get_capabilities_overview,
             "/api/snapshot": self._get_snapshot,
         }
@@ -328,6 +355,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         if download:
@@ -462,6 +490,26 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _get_smart_zones(self, _qs: Dict[str, list]) -> None:
         self._send_json({"ok": True, **self.server.app.isapi.get_smart_zones()})
 
+    def _get_stream_video(self, qs: Dict[str, list]) -> None:
+        app = self.server.app
+        allowed = allowed_streams_for_channel(app.cfg.channel)
+        sid = (qs.get("stream_id", [""])[0] or "").strip() or app.worker.status()["stream_id"]
+        if sid not in allowed:
+            sid = allowed[0]
+        streams = app.isapi.get_streams()
+        caps = app.isapi.get_stream_capabilities(sid)
+        current = next((s for s in streams if s["id"] == sid), None)
+        self._send_json(
+            {
+                "ok": True,
+                "stream_id": sid,
+                "stream": current,
+                "streams": streams,
+                "capabilities": caps,
+                "mjpeg_quality": app.cfg.mjpeg_quality,
+            }
+        )
+
     def _get_capabilities_overview(self, _qs: Dict[str, list]) -> None:
         overview = self.server.app.isapi.get_capabilities_overview()
         self._send_json({"ok": True, **overview})
@@ -490,6 +538,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _serve_mjpeg(self) -> None:
         worker = self.server.app.worker
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         boundary = b"frame"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -582,6 +634,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "/api/ptz/patrol/stop": self._post_patrol_stop,
             "/api/stream": self._post_stream,
             "/api/stream/restart": self._post_stream_restart,
+            "/api/stream/video": self._post_stream_video,
             "/api/record/start": self._post_record_start,
             "/api/record/stop": self._post_record_stop,
             "/api/timelapse/start": self._post_timelapse_start,
@@ -640,7 +693,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if default_stream not in valid_streams:
             default_stream = valid_streams[0]
         mjpeg_quality = safe_int(
-            data.get("mjpeg_quality", cur.mjpeg_quality), 2, 15, "mjpeg_quality"
+            data.get("mjpeg_quality", cur.mjpeg_quality), 1, 15, "mjpeg_quality"
         )
         mac = normalize_mac(str(data.get("mac", cur.mac))) if "mac" in data else cur.mac
 
@@ -843,6 +896,59 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         worker = self.server.app.worker
         worker.restart()
         return {"stream_worker": worker.status()}
+
+    def _post_stream_video(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        app = self.server.app
+        allowed = allowed_streams_for_channel(app.cfg.channel)
+        sid = str(data.get("stream_id") or app.worker.status()["stream_id"]).strip()
+        if sid not in allowed:
+            raise ValueError(f"不支持的码流: {sid}")
+
+        video_keys = ("width", "height", "codec", "max_fps", "bitrate_kbps", "quality_control", "h264_profile")
+        has_video_updates = any(k in data for k in video_keys)
+        if has_video_updates:
+            res = app.isapi.update_stream_video(sid, data)
+        else:
+            streams = app.isapi.get_streams()
+            res = {
+                "stream_id": sid,
+                "stream": next((s for s in streams if s["id"] == sid), None),
+                "streams": streams,
+                "capabilities": app.isapi.get_stream_capabilities(sid),
+            }
+
+        quality_changed = False
+        if "mjpeg_quality" in data:
+            new_q = safe_int(data["mjpeg_quality"], 1, 15, "mjpeg_quality")
+            with app._cfg_lock:
+                if new_q != app.cfg.mjpeg_quality:
+                    cur = app.cfg
+                    new_cfg = AppConfig(
+                        host=cur.host,
+                        http_port=cur.http_port,
+                        rtsp_port=cur.rtsp_port,
+                        username=cur.username,
+                        password=cur.password,
+                        channel=cur.channel,
+                        listen_host=cur.listen_host,
+                        listen_port=cur.listen_port,
+                        default_stream=cur.default_stream,
+                        mjpeg_quality=new_q,
+                        mac=cur.mac,
+                    )
+                    app.cfg = new_cfg
+                    if app.config_path is not None and new_cfg.is_configured:
+                        save_config(new_cfg, app.config_path)
+                    quality_changed = app.worker.set_quality(new_q)
+
+        if has_video_updates and app.worker.status()["stream_id"] == sid and not quality_changed:
+            app.worker.restart()
+
+        return {
+            **res,
+            "mjpeg_quality": app.cfg.mjpeg_quality,
+            "stream_worker": app.worker.status(),
+        }
 
     def _post_image(self, data: Dict[str, Any]) -> Dict[str, Any]:
         return {"image": self.server.app.isapi.update_image_settings(data)}

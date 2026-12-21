@@ -536,7 +536,8 @@ class TwoWayAudioSession:
             cfg = self._cfg
             ch = cfg.channel
 
-        # Briefly open camera two-way audio channel via HikISAPI
+        # Briefly open camera two-way audio channel via HikISAPI.
+        # If disabled on camera, auto-enable two_way_enabled and retry once.
         try:
             self._isapi._request(
                 "PUT",
@@ -544,11 +545,20 @@ class TwoWayAudioSession:
                 body=b"",
                 timeout=4.0,
             )
-        except Exception as exc:
-            msg = redact(str(exc), cfg.password)
-            with self._lock:
-                self._error = msg
-            raise RuntimeError(f"无法开启摄像头对讲通道: {msg}") from exc
+        except Exception as first_exc:
+            try:
+                self._isapi.update_audio_settings({"two_way_enabled": True})
+                self._isapi._request(
+                    "PUT",
+                    f"/ISAPI/System/TwoWayAudio/channels/{ch}/open",
+                    body=b"",
+                    timeout=4.0,
+                )
+            except Exception as exc:
+                msg = redact(str(exc or first_exc), cfg.password)
+                with self._lock:
+                    self._error = msg
+                raise RuntimeError(f"无法开启摄像头对讲通道: {msg}") from exc
 
         with self._cond:
             self._active = True

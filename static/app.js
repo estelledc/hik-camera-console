@@ -206,6 +206,9 @@
     });
     if (target === "media") {
       loadMedia();
+    } else if (target === "image") {
+      if (!state.capsLoaded && state.configured) loadCapabilitiesOverview();
+      if (state.configured) loadStreamVideo({ silent: true });
     } else if (target === "advanced") {
       if (!state.capsLoaded && state.configured) loadCapabilitiesOverview();
       if (!state.zonesLoaded && state.configured) loadSmartZones({ silent: true });
@@ -316,7 +319,8 @@
       overlay.classList.remove("hidden");
     }
     $("hudFps").textContent = `${w.fps.toFixed(1)} FPS`;
-    $("metaStream").textContent = w.stream_label || w.stream_id;
+    const liveStreamInfo = state.streamsById && state.streamsById[w.stream_id];
+    $("metaStream").textContent = (liveStreamInfo && liveStreamInfo.label) || w.stream_label || w.stream_id;
     $("metaFps").textContent = `${w.fps.toFixed(1)} fps`;
     $("metaAge").textContent = w.last_frame_age_ms != null ? `${w.last_frame_age_ms} ms` : "--";
     $("metaViewers").textContent = String(w.viewers);
@@ -423,24 +427,7 @@
         $("presetIdInput").max = String(state.caps.max_preset_num || 300);
       }
       if (Array.isArray(data.streams) && data.streams.length) {
-        const sel = $("streamSelect");
-        const cur = sel.value;
-        sel.innerHTML = "";
-        data.streams.forEach((s) => {
-          const opt = document.createElement("option");
-          opt.value = s.id;
-          opt.textContent = `${s.label} (${s.id})`;
-          sel.appendChild(opt);
-        });
-        if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
-        const sbox = $("sysStreamsBox");
-        if (sbox) {
-          sbox.innerHTML = data.streams
-            .map((s) =>
-              `<div class="mono-line"><b>${escapeHtml(s.id)}</b> ${escapeHtml(s.width)}×${escapeHtml(s.height)} ${escapeHtml(s.codec)} · ${s.max_fps}fps · ${escapeHtml(s.bitrate_kbps)}kbps</div>`
-            )
-            .join("");
-        }
+        updateStreamsUI(data.streams);
       }
       applyPtzUI(data.ptz);
       fillAbsoluteFromCurrent();
@@ -453,7 +440,7 @@
     }
   }
 
-  function schedulePoll(delayMs = 1000) {
+  function schedulePoll(delayMs = 1500) {
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
@@ -464,8 +451,12 @@
 
   async function pollStatus() {
     if (state.pollInFlight) return;
+    if (state.moving) {
+      schedulePoll(500);
+      return;
+    }
     state.pollInFlight = true;
-    let nextDelay = 1000;
+    let nextDelay = 1500;
     try {
       const data = await api("/api/status");
       const wasServerDown = !state.serverOnline;
@@ -612,6 +603,7 @@
     try {
       await api("/api/ptz/stop", { method: "POST", body: "{}" });
     } catch (_) {}
+    schedulePoll(250);
   }
 
   function bindHoldButton(btn, panDir, tiltDir, zoomDir) {
@@ -710,13 +702,19 @@
     if (!rec) return;
     state.recording = !!rec.recording;
     const topBtn = $("recordBtn");
+    const topLabel = $("recordBtnLabel");
+    const hudRec = $("hudRecChip");
+    const tabDot = $("tabDotMedia");
     const mediaBtn = $("mediaRecBtn");
     const badge = $("recBadge");
     const detail = $("recDetail");
     if (state.recording) {
       const dur = formatDuration(rec.duration_sec);
       topBtn.classList.add("recording");
-      topBtn.textContent = `■ ${dur}`;
+      if (topLabel) topLabel.textContent = dur;
+      else topBtn.textContent = `■ ${dur}`;
+      if (hudRec) hudRec.style.display = "inline-flex";
+      if (tabDot) tabDot.classList.remove("hidden");
       mediaBtn.classList.add("btn-danger");
       mediaBtn.classList.remove("btn-primary");
       mediaBtn.textContent = `停止录像 (${dur})`;
@@ -724,7 +722,10 @@
       detail.textContent = `正在录制 ${rec.filename} · ${formatBytes(rec.bytes)} (码流 ${rec.stream_id})`;
     } else {
       topBtn.classList.remove("recording");
-      topBtn.textContent = "● 录像";
+      if (topLabel) topLabel.textContent = "录像";
+      else topBtn.textContent = "● 录像";
+      if (hudRec) hudRec.style.display = "none";
+      if (tabDot) tabDot.classList.add("hidden");
       mediaBtn.classList.remove("btn-danger");
       mediaBtn.classList.add("btn-primary");
       mediaBtn.textContent = "开始录像";
@@ -966,6 +967,8 @@
     }
     const btn = $("alertToggleBtn");
     const status = $("alertStatusText");
+    const tabDotAdv = $("tabDotAdvanced");
+    if (tabDotAdv) tabDotAdv.classList.toggle("hidden", !al.running);
     if (al.running) {
       btn.textContent = "停止监听";
       btn.classList.add("btn-danger");
@@ -1077,7 +1080,11 @@
     if (state.listening) {
       const ls = state.audioStatus || {};
       if (ls.state === "streaming") parts.push("监听中");
-      else if (ls.state === "no_audio") parts.push(ls.error || "当前码流无音频轨");
+      else if (ls.state === "no_audio") {
+        stopListening();
+        toast(ls.error || "当前码流未封装音频轨，请先在「进阶 → 音频」开启主码流封装音频", "err");
+        return;
+      }
       else if (ls.state === "error") parts.push(`监听异常: ${ls.error || "重连中"}`);
       else parts.push("正在连接音频流...");
     } else {
@@ -1436,6 +1443,7 @@
       state.box3dMode = false;
       $("toggle3dBtn").classList.remove("active-toggle");
       $("box3dLayer").classList.remove("on");
+      if ($("hud3dChip")) $("hud3dChip").style.display = "none";
     }
     const mode = $("zoneModeSelect").value;
     state.zoneDrawMode = true;
@@ -1507,9 +1515,10 @@
 
       const nets = data.network || [];
       $("sysNetBox").innerHTML = nets.length
-        ? nets.map((n) =>
-            `<div class="mono-line">NIC ${escapeHtml(n.id)}: ${escapeHtml(n.ip)} · ${escapeHtml(n.speed)}Mbps/${escapeHtml(n.duplex)} · ${escapeHtml(n.mac)}</div>`
-          ).join("")
+        ? nets.map((n) => {
+            const link = n.speed ? `${n.speed}Mbps/${n.duplex || "-"}` : "未连接";
+            return `<div class="mono-line">NIC ${escapeHtml(n.id)}: ${escapeHtml(n.ip || "--")} · ${escapeHtml(link)} · ${escapeHtml(n.mac || "--")}</div>`;
+          }).join("")
         : "无网络接口信息";
 
       const fbox = $("forbiddenBox");
@@ -1616,15 +1625,26 @@
   });
 
   $("toggleHudBtn").addEventListener("click", () => {
-    $("crosshair").classList.toggle("on");
+    const on = $("crosshair").classList.toggle("on");
+    $("toggleHudBtn").classList.toggle("active-toggle", on);
   });
 
   $("toggle3dBtn").addEventListener("click", () => {
     state.box3dMode = !state.box3dMode;
     $("toggle3dBtn").classList.toggle("active-toggle", state.box3dMode);
     $("box3dLayer").classList.toggle("on", state.box3dMode);
+    if ($("hud3dChip")) $("hud3dChip").style.display = state.box3dMode ? "inline-flex" : "none";
     toast(state.box3dMode ? "已开启 3D 框选：在画面拖拽框选即可定位放大" : "已关闭 3D 框选", "");
   });
+
+  function toggleSidebar() {
+    const shell = $("appShell");
+    if (!shell) return;
+    const collapsed = shell.classList.toggle("sidebar-collapsed");
+    $("toggleSidebarBtn")?.classList.toggle("active-toggle", collapsed);
+    setTimeout(renderZoneOverlay, 220);
+  }
+  $("toggleSidebarBtn")?.addEventListener("click", toggleSidebar);
 
   // 3D Box Drag-to-Zoom on viewport (accounts for object-fit: contain letterbox bars)
   (() => {
@@ -1781,7 +1801,8 @@
   });
   $("liveAudio").addEventListener("error", () => {
     if (state.listening) {
-      toast("音频流连接失败（请确认已开启主码流封装音频）", "err");
+      stopListening();
+      toast("音频流连接失败（请确认已在「进阶 → 音频」开启主码流封装音频）", "err");
     }
   });
 
@@ -2149,6 +2170,28 @@
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = (e.target && e.target.tagName) || "";
     if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+    if (e.code === "Escape") {
+      if (!$("mediaModal").classList.contains("hidden")) {
+        closeMediaModal();
+        return;
+      }
+      if (state.zoneDrawMode) {
+        exitZoneDrawMode({ keepDraft: false });
+        return;
+      }
+      if (state.box3dMode) {
+        state.box3dMode = false;
+        $("toggle3dBtn").classList.remove("active-toggle");
+        $("box3dLayer").classList.remove("on");
+        if ($("hud3dChip")) $("hud3dChip").style.display = "none";
+        return;
+      }
+    }
+    if (e.code === "KeyB") {
+      e.preventDefault();
+      toggleSidebar();
+      return;
+    }
     if (e.code === "Space") {
       e.preventDefault();
       stopMove();
@@ -2248,8 +2291,332 @@
     });
   });
 
+  const QUALITY_PRESETS = {
+    ultra1080: {
+      label: "极限原画 1080P",
+      width: 1920,
+      height: 1080,
+      codec: "H.265",
+      max_fps: 25,
+      bitrate_kbps: 8192,
+      quality_control: "CBR",
+      mjpeg_quality: 1,
+    },
+    fine1080_265: {
+      label: "极清 1080P (H.265)",
+      width: 1920,
+      height: 1080,
+      codec: "H.265",
+      max_fps: 25,
+      bitrate_kbps: 4096,
+      quality_control: "CBR",
+      mjpeg_quality: 2,
+    },
+    hd1080_264: {
+      label: "超清 1080P (H.264)",
+      width: 1920,
+      height: 1080,
+      codec: "H.264",
+      h264_profile: "High",
+      max_fps: 20,
+      bitrate_kbps: 4096,
+      quality_control: "CBR",
+      mjpeg_quality: 2,
+    },
+    hd960: {
+      label: "高清 960P (4:3)",
+      width: 1280,
+      height: 960,
+      codec: "H.264",
+      h264_profile: "Main",
+      max_fps: 20,
+      bitrate_kbps: 3072,
+      quality_control: "CBR",
+      mjpeg_quality: 3,
+    },
+    std720: {
+      label: "标准 720P",
+      width: 1280,
+      height: 720,
+      codec: "H.264",
+      h264_profile: "Main",
+      max_fps: 15,
+      bitrate_kbps: 2048,
+      quality_control: "CBR",
+      mjpeg_quality: 4,
+    },
+    eco720: {
+      label: "省流 720P",
+      width: 1280,
+      height: 720,
+      codec: "H.264",
+      h264_profile: "Main",
+      max_fps: 10,
+      bitrate_kbps: 1024,
+      quality_control: "CBR",
+      mjpeg_quality: 5,
+    },
+  };
+
+  function updateStreamsUI(streams) {
+    if (!Array.isArray(streams) || !streams.length) return;
+    state.streamsById = {};
+    streams.forEach((s) => { state.streamsById[s.id] = s; });
+
+    const shortStreamLabel = (s) => `${String(s.label || s.id).replace(/\s*\([^)]*\)/g, "")} (${s.id})`;
+
+    const sel = $("streamSelect");
+    const cur = sel.value;
+    sel.innerHTML = "";
+    streams.forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = s.id;
+      opt.textContent = shortStreamLabel(s);
+      sel.appendChild(opt);
+    });
+    if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+
+    const svSel = $("svStreamSelect");
+    if (svSel) {
+      const svCur = svSel.value;
+      svSel.innerHTML = "";
+      streams.forEach((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        opt.textContent = shortStreamLabel(s);
+        svSel.appendChild(opt);
+      });
+      if ([...svSel.options].some((o) => o.value === svCur)) svSel.value = svCur;
+    }
+
+    const sbox = $("sysStreamsBox");
+    if (sbox) {
+      sbox.innerHTML = streams
+        .map((s) =>
+          `<div class="mono-line"><b>${escapeHtml(s.id)}</b> ${escapeHtml(s.width)}×${escapeHtml(s.height)} ${escapeHtml(s.codec)} · ${s.max_fps}fps · ${escapeHtml(s.bitrate_kbps)}kbps</div>`
+        )
+        .join("");
+    }
+  }
+
+  function highlightActiveQualityPreset(stream, mjpegQ) {
+    const grid = $("qualityPresetGrid");
+    let matchedKey = "";
+    if (grid) {
+      grid.querySelectorAll(".q-preset").forEach((btn) => {
+        const key = btn.dataset.preset;
+        const p = QUALITY_PRESETS[key];
+        const matched = !!(
+          p &&
+          stream &&
+          Number(stream.width) === p.width &&
+          Number(stream.height) === p.height &&
+          stream.codec === p.codec &&
+          Math.round(Number(stream.max_fps || 0)) === p.max_fps &&
+          Number(stream.bitrate_kbps || 0) === p.bitrate_kbps &&
+          Number(mjpegQ || 0) === p.mjpeg_quality
+        );
+        if (matched) matchedKey = key;
+        btn.classList.toggle("active", matched);
+      });
+    }
+    const qSel = $("quickQualitySelect");
+    if (qSel && document.activeElement !== qSel) {
+      qSel.value = matchedKey;
+    }
+  }
+
+  function applyStreamVideoFields(data) {
+    if (!data) return;
+    if (Array.isArray(data.streams) && data.streams.length) {
+      updateStreamsUI(data.streams);
+    }
+    const caps = data.capabilities || {};
+    const st = data.stream || {};
+    const sid = data.stream_id || st.id || $("svStreamSelect").value;
+    if ($("svStreamSelect") && sid) $("svStreamSelect").value = sid;
+
+    const resList = caps.resolutions || [];
+    const resSel = $("svResSelect");
+    if (resSel && resList.length) {
+      resSel.innerHTML = "";
+      resList.forEach((r) => {
+        const opt = document.createElement("option");
+        opt.value = `${r.width}x${r.height}`;
+        opt.textContent = r.label || `${r.width}×${r.height}`;
+        resSel.appendChild(opt);
+      });
+      const curRes = `${st.width}x${st.height}`;
+      if ([...resSel.options].some((o) => o.value === curRes)) resSel.value = curRes;
+    }
+
+    const codecSel = $("svCodecSelect");
+    if (codecSel && Array.isArray(caps.codecs) && caps.codecs.length) {
+      codecSel.innerHTML = "";
+      caps.codecs.forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c;
+        opt.textContent = c;
+        codecSel.appendChild(opt);
+      });
+      if (st.codec && [...codecSel.options].some((o) => o.value === st.codec)) {
+        codecSel.value = st.codec;
+      }
+    }
+
+    const fpsSel = $("svFpsSelect");
+    if (fpsSel && Array.isArray(caps.fps_options) && caps.fps_options.length) {
+      fpsSel.innerHTML = "";
+      caps.fps_options.forEach((f) => {
+        const opt = document.createElement("option");
+        opt.value = String(f);
+        opt.textContent = `${f} fps`;
+        fpsSel.appendChild(opt);
+      });
+      const curFps = Number(st.max_fps || 0);
+      if (curFps > 0) {
+        const nearest = caps.fps_options.reduce((best, x) =>
+          Math.abs(x - curFps) < Math.abs(best - curFps) ? x : best
+        );
+        fpsSel.value = String(nearest);
+      }
+    }
+
+    const brInput = $("svBitrateInput");
+    if (brInput) {
+      if (caps.bitrate_min) brInput.min = String(caps.bitrate_min);
+      if (caps.bitrate_max) brInput.max = String(caps.bitrate_max);
+      if (st.bitrate_kbps) brInput.value = String(st.bitrate_kbps);
+    }
+
+    const qctSel = $("svQctSelect");
+    if (qctSel && st.quality_control) {
+      qctSel.value = st.quality_control;
+    }
+
+    const mq = Number(data.mjpeg_quality || 4);
+    if ($("svMjpegQ")) {
+      $("svMjpegQ").value = String(Math.min(10, Math.max(1, mq)));
+      $("svMjpegQVal").textContent = String(mq);
+    }
+
+    const topRes = resList[0];
+    const maxFps = (caps.fps_options && caps.fps_options[0]) || "--";
+    const maxBr = caps.bitrate_max || "--";
+    const codecsText = (caps.codecs || []).join("/");
+    if ($("svCapsSummary")) {
+      $("svCapsSummary").textContent = topRes
+        ? `码流 ${sid} 硬件上限：${topRes.width}×${topRes.height} · ${maxFps} fps · ${maxBr} kbps · ${codecsText}`
+        : `码流 ${sid}`;
+    }
+
+    highlightActiveQualityPreset(st, mq);
+  }
+
+  async function loadStreamVideo({ streamId = "", silent = false } = {}) {
+    if (!state.configured) return;
+    const sid = streamId || ($("svStreamSelect") && $("svStreamSelect").value) || "101";
+    try {
+      const data = await api(`/api/stream/video?stream_id=${encodeURIComponent(sid)}`);
+      applyStreamVideoFields(data);
+    } catch (err) {
+      if (!silent) toast("读取画质配置失败: " + err.message, "err");
+    }
+  }
+
+  async function submitStreamVideo(payload, successMsg = "画质设置已应用，画面正在重连") {
+    const res = await api("/api/stream/video", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    applyStreamVideoFields(res);
+    if (res.stream_worker) {
+      applyWorkerUI(res.stream_worker, "", true);
+    }
+    setTimeout(refreshMjpegImg, 700);
+    toast(successMsg, "ok");
+  }
+
   $("refreshCapsBtn").addEventListener("click", loadCapabilitiesOverview);
   $("refreshSysBtn").addEventListener("click", loadCapabilitiesOverview);
+
+  if ($("svMjpegQ")) {
+    $("svMjpegQ").addEventListener("input", () => {
+      $("svMjpegQVal").textContent = $("svMjpegQ").value;
+    });
+  }
+  if ($("refreshStreamVideoBtn")) {
+    $("refreshStreamVideoBtn").addEventListener("click", () => loadStreamVideo());
+  }
+  if ($("svStreamSelect")) {
+    $("svStreamSelect").addEventListener("change", () => {
+      loadStreamVideo({ streamId: $("svStreamSelect").value });
+    });
+  }
+  async function applyQualityPresetByKey(key) {
+    const preset = QUALITY_PRESETS[key];
+    if (!preset) return;
+    const mainSid = `${($("cfgChannel") && $("cfgChannel").value) || "1"}01`;
+    if ($("streamSelect").value !== mainSid) {
+      await api("/api/stream", { method: "POST", body: JSON.stringify({ stream_id: mainSid }) });
+    }
+    await submitStreamVideo(
+      { stream_id: mainSid, ...preset },
+      `已切换至「${preset.label}」，画面重连中...`
+    );
+  }
+
+  if ($("qualityPresetGrid")) {
+    $("qualityPresetGrid").querySelectorAll(".q-preset").forEach((btn) => {
+      btn.addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+        try {
+          await applyQualityPresetByKey(btn.dataset.preset);
+        } catch (err) {
+          toast("切换画质档位失败: " + err.message, "err");
+        }
+      }));
+    });
+  }
+
+  if ($("quickQualitySelect")) {
+    $("quickQualitySelect").addEventListener("change", async (e) => {
+      const sel = e.currentTarget;
+      const key = sel.value;
+      if (!key) return;
+      sel.disabled = true;
+      try {
+        await applyQualityPresetByKey(key);
+      } catch (err) {
+        toast("切换画质档位失败: " + err.message, "err");
+        sel.value = "";
+      } finally {
+        sel.disabled = false;
+      }
+    });
+  }
+  if ($("applyStreamVideoBtn")) {
+    $("applyStreamVideoBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try {
+        const sid = $("svStreamSelect").value || "101";
+        const [wStr, hStr] = ($("svResSelect").value || "").split("x");
+        const payload = {
+          stream_id: sid,
+          codec: $("svCodecSelect").value,
+          max_fps: Number($("svFpsSelect").value),
+          bitrate_kbps: Number($("svBitrateInput").value),
+          quality_control: $("svQctSelect").value,
+          mjpeg_quality: Number($("svMjpegQ").value),
+        };
+        if (wStr && hStr) {
+          payload.width = Number(wStr);
+          payload.height = Number(hStr);
+        }
+        await submitStreamVideo(payload);
+      } catch (err) {
+        toast("应用画质设置失败: " + err.message, "err");
+      }
+    }));
+  }
 
   $("applyImageBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
     try {
@@ -2316,6 +2683,7 @@
     if (state.configured) {
       loadInfo({ silent: true });
       loadPresets({ silent: true });
+      loadStreamVideo({ silent: true });
     }
     pollStatus();
   });

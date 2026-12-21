@@ -95,13 +95,21 @@ class RTSPMjpegWorker:
             "-loglevel",
             "warning",
             "-fflags",
-            "nobuffer",
+            "+nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
+            "-avioflags",
+            "direct",
+            "-max_delay",
+            "0",
+            "-thread_type",
+            "slice",
+            "-threads",
+            "1",
             "-analyzeduration",
-            "500000",
+            "200000",
             "-probesize",
-            "500000",
+            "131072",
             "-rtsp_transport",
             "tcp",
         ]
@@ -111,6 +119,10 @@ class RTSPMjpegWorker:
                 "-i",
                 self._rtsp_url(stream_id),
                 "-an",
+                "-vsync",
+                "0",
+                "-flush_packets",
+                "1",
                 "-f",
                 "image2pipe",
                 "-vcodec",
@@ -191,6 +203,24 @@ class RTSPMjpegWorker:
             self._cond.notify_all()
         self._kill_proc(proc)
 
+    def set_quality(self, quality: int) -> bool:
+        q = max(1, min(15, int(quality)))
+        with self._cond:
+            if self.quality == q:
+                return False
+            self.quality = q
+            self._restart_generation += 1
+            self._state = "connecting" if self._configured else "unconfigured"
+            self._error = "" if self._configured else "尚未配置摄像头密码"
+            self._frame_times.clear()
+            proc = self._proc
+            self._proc = None
+            if self._viewers > 0:
+                self._ensure_thread_locked()
+            self._cond.notify_all()
+        self._kill_proc(proc)
+        return True
+
     def restart(self) -> None:
         with self._cond:
             self._restart_generation += 1
@@ -258,6 +288,7 @@ class RTSPMjpegWorker:
                 "fps": fps,
                 "frame_seq": self._frame_seq,
                 "last_frame_age_ms": age_ms,
+                "mjpeg_quality": self.quality,
                 "error": self._error,
             }
 
@@ -339,7 +370,7 @@ class RTSPMjpegWorker:
                             stalled = True
                             break
                         continue
-                    chunk = os.read(stdout_fd, 32768)
+                    chunk = os.read(stdout_fd, 65536)
                     if not chunk:
                         break
                     last_activity = time.monotonic()
@@ -347,6 +378,7 @@ class RTSPMjpegWorker:
                     if len(buf) > 4 * 1024 * 1024:
                         buf.clear()
                         continue
+                    latest_in_chunk: Optional[bytes] = None
                     while True:
                         soi = buf.find(b"\xff\xd8")
                         if soi < 0:
@@ -358,13 +390,14 @@ class RTSPMjpegWorker:
                         eoi = buf.find(b"\xff\xd9", 2)
                         if eoi < 0:
                             break
-                        frame = bytes(buf[: eoi + 2])
+                        latest_in_chunk = bytes(buf[: eoi + 2])
                         del buf[: eoi + 2]
+                    if latest_in_chunk is not None:
                         now = time.monotonic()
                         got_frame = True
                         backoff = 1.0
                         with self._cond:
-                            self._latest_frame = frame
+                            self._latest_frame = latest_in_chunk
                             self._frame_seq += 1
                             self._last_frame_ts = now
                             self._frame_times.append(now)

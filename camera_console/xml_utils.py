@@ -120,6 +120,148 @@ def _find_child(elem: ET.Element, name: str) -> Optional[ET.Element]:
     return None
 
 
+def parse_stream_capabilities_xml(root: ET.Element) -> Dict[str, Any]:
+    """Parse /ISAPI/Streaming/channels/{id}/capabilities into structured video options."""
+    video = root.find("h:Video", namespaces=NS)
+    if video is None:
+        return {
+            "resolutions": [],
+            "codecs": [],
+            "fps_options": [],
+            "bitrate_min": 32,
+            "bitrate_max": 16384,
+            "quality_control_types": ["CBR", "VBR"],
+            "h264_profiles": ["Baseline", "Main", "High"],
+        }
+
+    def split_opt(tag: str) -> List[str]:
+        el = video.find(f"h:{tag}", namespaces=NS)
+        if el is None:
+            return []
+        raw = (el.attrib.get("opt") or "").strip()
+        if raw:
+            return [p.strip() for p in raw.split(",") if p.strip()]
+        txt = (el.text or "").strip()
+        return [txt] if txt else []
+
+    widths = split_opt("videoResolutionWidth")
+    heights = split_opt("videoResolutionHeight")
+    res_pairs: List[Tuple[int, int]] = []
+    seen_res = set()
+    for w_str, h_str in zip(widths, heights):
+        if w_str.isdigit() and h_str.isdigit():
+            pair = (int(w_str), int(h_str))
+            if pair not in seen_res:
+                seen_res.add(pair)
+                res_pairs.append(pair)
+    res_pairs.sort(key=lambda p: (p[0] * p[1], p[0], p[1]), reverse=True)
+    resolutions = [
+        {"width": w, "height": h, "label": f"{h}P ({w}×{h})"} for w, h in res_pairs
+    ]
+
+    codecs = [c for c in split_opt("videoCodecType") if c in ("H.264", "H.265", "MJPEG")]
+    if not codecs:
+        codecs = ["H.264"]
+
+    raw_fps = split_opt("maxFrameRate")
+    fps_set = set()
+    for item in raw_fps:
+        if item.isdigit():
+            val = int(item)
+            if val >= 100:
+                fps_set.add(round(val / 100.0, 2))
+    fps_options = sorted(fps_set, reverse=True)
+
+    cbr_el = video.find("h:constantBitRate", namespaces=NS)
+    vbr_el = video.find("h:vbrUpperCap", namespaces=NS)
+    br_el = cbr_el if cbr_el is not None else vbr_el
+    bitrate_min, bitrate_max = 32, 16384
+    if br_el is not None:
+        try:
+            bitrate_min = max(32, int(br_el.attrib.get("min", "32")))
+            bitrate_max = max(bitrate_min, int(br_el.attrib.get("max", "16384")))
+        except ValueError:
+            pass
+
+    qct = split_opt("videoQualityControlType") or ["CBR", "VBR"]
+    h264_profiles = split_opt("H264Profile") or ["Baseline", "Main", "High"]
+
+    return {
+        "resolutions": resolutions,
+        "codecs": codecs,
+        "fps_options": fps_options,
+        "bitrate_min": bitrate_min,
+        "bitrate_max": bitrate_max,
+        "quality_control_types": qct,
+        "h264_profiles": h264_profiles,
+    }
+
+
+def _set_or_insert_video_tag(text: str, tag: str, value: str, anchor_tag: str) -> str:
+    try:
+        return set_xml_tag_text(text, tag, value, after_marker="<Video")
+    except ValueError:
+        pattern = re.compile(
+            rf"(</{re.escape(anchor_tag)}>)", re.DOTALL
+        )
+        escaped = xml_escape(str(value))
+        new_text, count = pattern.subn(
+            rf"\1\n<{tag}>{escaped}</{tag}>", text, count=1
+        )
+        if count > 0:
+            return new_text
+        return text
+
+
+def patch_stream_video_xml(xml_text: str, updates: Dict[str, Any]) -> str:
+    """Patch <Video> fields in a Hikvision StreamingChannel XML document."""
+    txt = xml_text
+    if "codec" in updates:
+        txt = set_xml_tag_text(txt, "videoCodecType", str(updates["codec"]), after_marker="<Video")
+    if "width" in updates:
+        txt = set_xml_tag_text(txt, "videoResolutionWidth", str(updates["width"]), after_marker="<Video")
+    if "height" in updates:
+        txt = set_xml_tag_text(txt, "videoResolutionHeight", str(updates["height"]), after_marker="<Video")
+    if "quality_control" in updates:
+        txt = set_xml_tag_text(
+            txt, "videoQualityControlType", str(updates["quality_control"]), after_marker="<Video"
+        )
+    if "bitrate_kbps" in updates:
+        br_str = str(updates["bitrate_kbps"])
+        qct = str(updates.get("quality_control", "")).upper()
+        if qct == "VBR":
+            txt = _set_or_insert_video_tag(txt, "vbrUpperCap", br_str, "videoQualityControlType")
+            try:
+                txt = set_xml_tag_text(txt, "constantBitRate", br_str, after_marker="<Video")
+            except ValueError:
+                pass
+        else:
+            txt = _set_or_insert_video_tag(txt, "constantBitRate", br_str, "videoQualityControlType")
+            try:
+                txt = set_xml_tag_text(txt, "vbrUpperCap", br_str, after_marker="<Video")
+            except ValueError:
+                pass
+    if "max_frame_rate_raw" in updates:
+        txt = set_xml_tag_text(
+            txt, "maxFrameRate", str(updates["max_frame_rate_raw"]), after_marker="<Video"
+        )
+    if "h264_profile" in updates:
+        try:
+            txt = set_xml_tag_text(
+                txt, "H264Profile", str(updates["h264_profile"]), after_marker="<Video"
+            )
+        except ValueError:
+            pass
+    if "gov_length" in updates:
+        try:
+            txt = set_xml_tag_text(
+                txt, "GovLength", str(updates["gov_length"]), after_marker="<Video"
+            )
+        except ValueError:
+            pass
+    return txt
+
+
 def _find_children(elem: ET.Element, name: str) -> List[ET.Element]:
     return [child for child in elem if local_tag(child.tag) == name]
 

@@ -324,6 +324,19 @@ class HttpApiTests(unittest.TestCase):
         )
         self.assertEqual(code, 400)
 
+    def test_host_rebinding_blocked_and_security_headers(self) -> None:
+        # DNS rebinding Host header must be rejected with 403
+        code, _, _ = self._req(
+            "/api/health", headers={"Host": "evil.example:8765"}
+        )
+        self.assertEqual(code, 403)
+
+        req = urllib.request.Request(self.base + "/api/health")
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+            self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+
     def test_config_api_redacts_password_and_persists(self) -> None:
         code, _, raw = self._req("/api/config")
         self.assertEqual(code, 200)
@@ -366,6 +379,12 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(code, 206)
         self.assertIn("video/mp4", ctype)
         self.assertEqual(raw, b"2345")
+
+        # Out-of-bounds range returns 416
+        code, _, _ = self._req(
+            "/media/recordings/rec_test.mp4", headers={"Range": "bytes=999-1000"}
+        )
+        self.assertEqual(code, 416)
 
         # Traversal blocked
         code, _, _ = self._req("/media/captures/..%2Fconfig.local.json")
@@ -672,6 +691,240 @@ class AudioAndSmartZoneTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 t.join(timeout=2.0)
+
+
+class StreamVideoTests(unittest.TestCase):
+    SAMPLE_CAPS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<StreamingChannel version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<id opt="1,2,3">101</id>
+<Video>
+  <videoCodecType opt="H.264,H.265">H.264</videoCodecType>
+  <videoResolutionWidth opt="1280,1280,1920">1280</videoResolutionWidth>
+  <videoResolutionHeight opt="720,960,1080">720</videoResolutionHeight>
+  <videoQualityControlType opt="CBR,VBR">CBR</videoQualityControlType>
+  <constantBitRate min="32" max="16384">2048</constantBitRate>
+  <maxFrameRate opt="2500,2000,1500,1000,50,25">1000</maxFrameRate>
+  <H264Profile opt="Baseline,Main,High">Main</H264Profile>
+</Video>
+</StreamingChannel>"""
+
+    SAMPLE_STREAM_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<StreamingChannel version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<id>101</id>
+<Video>
+  <videoCodecType>H.264</videoCodecType>
+  <videoResolutionWidth>1280</videoResolutionWidth>
+  <videoResolutionHeight>720</videoResolutionHeight>
+  <videoQualityControlType>CBR</videoQualityControlType>
+  <constantBitRate>2048</constantBitRate>
+  <maxFrameRate>1000</maxFrameRate>
+  <H264Profile>Main</H264Profile>
+</Video>
+</StreamingChannel>"""
+
+    def test_parse_stream_capabilities(self) -> None:
+        from camera_console.xml_utils import parse_stream_capabilities_xml, parse_xml
+
+        _, root = parse_xml(self.SAMPLE_CAPS_XML)
+        caps = parse_stream_capabilities_xml(root)
+        self.assertEqual(
+            [(r["width"], r["height"]) for r in caps["resolutions"]],
+            [(1920, 1080), (1280, 960), (1280, 720)],
+        )
+        self.assertEqual(caps["codecs"], ["H.264", "H.265"])
+        self.assertEqual(caps["fps_options"], [25.0, 20.0, 15.0, 10.0])
+        self.assertEqual(caps["bitrate_min"], 32)
+        self.assertEqual(caps["bitrate_max"], 16384)
+
+    def test_patch_stream_video_xml(self) -> None:
+        from camera_console.xml_utils import patch_stream_video_xml
+
+        patched = patch_stream_video_xml(
+            self.SAMPLE_STREAM_XML,
+            {
+                "codec": "H.265",
+                "width": 1920,
+                "height": 1080,
+                "quality_control": "VBR",
+                "bitrate_kbps": 4096,
+                "max_frame_rate_raw": 2500,
+                "h264_profile": "High",
+            },
+        )
+        self.assertIn("<videoCodecType>H.265</videoCodecType>", patched)
+        self.assertIn("<videoResolutionWidth>1920</videoResolutionWidth>", patched)
+        self.assertIn("<videoResolutionHeight>1080</videoResolutionHeight>", patched)
+        self.assertIn("<videoQualityControlType>VBR</videoQualityControlType>", patched)
+        self.assertIn("<vbrUpperCap>4096</vbrUpperCap>", patched)
+        self.assertIn("<maxFrameRate>2500</maxFrameRate>", patched)
+
+    def test_format_stream_label(self) -> None:
+        from camera_console.config import format_stream_label
+
+        self.assertEqual(
+            format_stream_label("101", "1920", "1080", 1),
+            "主码流 1080P (1920×1080)",
+        )
+        self.assertEqual(
+            format_stream_label("102", "352", "288", 1),
+            "子码流 288P (352×288)",
+        )
+
+
+class CliTests(unittest.TestCase):
+    def test_cli_parsers(self) -> None:
+        from camera_console.cli import parse_bool, parse_patrol_sequences, parse_points
+
+        self.assertTrue(parse_bool("true"))
+        self.assertFalse(parse_bool("off"))
+        self.assertEqual(
+            parse_points("100,200;300,400"),
+            [{"x": 100, "y": 200}, {"x": 300, "y": 400}],
+        )
+        self.assertEqual(
+            parse_patrol_sequences("1,2@30/20", 15, 15),
+            [
+                {"preset_id": 1, "speed": 15, "delay": 15},
+                {"preset_id": 2, "speed": 30, "delay": 20},
+            ],
+        )
+
+    def test_cli_commands_and_safety_guards(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from camera_console.cli import main as cli_main
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli_main(["commands"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertGreaterEqual(len(data["commands"]), 40)
+
+        # Preset 94 reboot must be blocked without --confirm-reboot
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = cli_main(["preset", "goto", "94"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--confirm-reboot", err.getvalue())
+
+        # media clear must be blocked without --yes
+        err2 = io.StringIO()
+        with redirect_stderr(err2):
+            rc = cli_main(["media", "clear", "captures"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--yes", err2.getvalue())
+
+        # --direct continuous move must be rejected for safety
+        err3 = io.StringIO()
+        with redirect_stderr(err3):
+            rc = cli_main(["--direct", "ptz", "move", "--pan", "20", "--continuous"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--direct", err3.getvalue())
+
+    def test_cli_direct_ptz_move_stops_before_exit(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from camera_console.cli import main as cli_main
+
+        events = []
+
+        class FakeISAPI:
+            def __init__(self, _cfg) -> None:
+                pass
+
+            def continuous_move(self, pan, tilt, zoom, duration_ms=None) -> None:
+                events.append(("move", pan, tilt, zoom, duration_ms))
+
+            def stop_move(self, timeout=3.0) -> None:
+                events.append(("stop",))
+
+        out = io.StringIO()
+        with patch("camera_console.cli.HikISAPI", FakeISAPI), patch(
+            "camera_console.cli.time.sleep", lambda _s: events.append(("sleep",))
+        ), redirect_stdout(out):
+            rc = cli_main(["--direct", "ptz", "move", "--pan", "25", "--duration-ms", "100"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [("move", 25, 0, 0, 100), ("sleep",), ("stop",)])
+
+    def test_cli_password_stdin_over_http(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from camera_console.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.local.json"
+            cfg = AppConfig(password="old-secret", listen_host="127.0.0.1", listen_port=0)
+            app = AppState(
+                cfg,
+                "/usr/bin/true",
+                config_path=cfg_path,
+                captures_dir=Path(tmp) / "captures",
+                recordings_dir=Path(tmp) / "recordings",
+            )
+            server = ConsoleServer(("127.0.0.1", 0), ConsoleHandler, app)
+            port = server.server_address[1]
+            app.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                out = io.StringIO()
+                with patch("sys.stdin", io.StringIO("new-secret-value\n")), redirect_stdout(out):
+                    rc = cli_main(
+                        [
+                            "--base-url",
+                            f"http://127.0.0.1:{port}",
+                            "config",
+                            "set",
+                            "--host",
+                            "192.168.1.99",
+                            "--password-stdin",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertNotIn("new-secret-value", out.getvalue())
+                self.assertEqual(app.cfg.host, "192.168.1.99")
+                self.assertEqual(app.cfg.password, "new-secret-value")
+            finally:
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=2.0)
+
+
+class IsapiThreadSafetyTests(unittest.TestCase):
+    def test_thread_local_openers_and_reconfigure_invalidation(self) -> None:
+        isapi = HikISAPI(AppConfig(host="192.168.1.10", password="secret"))
+        opener_main = isapi._get_thread_opener(
+            isapi._config_gen, isapi.base_url, isapi.username, isapi.password
+        )
+        opener_main_again = isapi._get_thread_opener(
+            isapi._config_gen, isapi.base_url, isapi.username, isapi.password
+        )
+        self.assertIs(opener_main, opener_main_again)
+
+        other_openers = []
+
+        def worker() -> None:
+            other_openers.append(
+                isapi._get_thread_opener(
+                    isapi._config_gen, isapi.base_url, isapi.username, isapi.password
+                )
+            )
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=2.0)
+        self.assertEqual(len(other_openers), 1)
+        self.assertIsNot(opener_main, other_openers[0])
+
+        isapi.reconfigure(AppConfig(host="192.168.1.20", password="secret2"))
+        opener_after_reconfig = isapi._get_thread_opener(
+            isapi._config_gen, isapi.base_url, isapi.username, isapi.password
+        )
+        self.assertIsNot(opener_main, opener_after_reconfig)
 
 
 if __name__ == "__main__":

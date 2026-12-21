@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BASE_DIR / "config.local.json"
@@ -29,6 +29,73 @@ STREAM_LABELS: Dict[str, str] = {
 }
 ALLOWED_STREAMS: Tuple[str, ...] = tuple(STREAM_LABELS.keys())
 
+QUALITY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "ultra1080": {
+        "label": "极限原画 1080P",
+        "width": 1920,
+        "height": 1080,
+        "codec": "H.265",
+        "max_fps": 25,
+        "bitrate_kbps": 8192,
+        "quality_control": "CBR",
+        "mjpeg_quality": 1,
+    },
+    "fine1080_265": {
+        "label": "极清 1080P (H.265)",
+        "width": 1920,
+        "height": 1080,
+        "codec": "H.265",
+        "max_fps": 25,
+        "bitrate_kbps": 4096,
+        "quality_control": "CBR",
+        "mjpeg_quality": 2,
+    },
+    "hd1080_264": {
+        "label": "超清 1080P (H.264)",
+        "width": 1920,
+        "height": 1080,
+        "codec": "H.264",
+        "h264_profile": "High",
+        "max_fps": 20,
+        "bitrate_kbps": 4096,
+        "quality_control": "CBR",
+        "mjpeg_quality": 2,
+    },
+    "hd960": {
+        "label": "高清 960P (4:3)",
+        "width": 1280,
+        "height": 960,
+        "codec": "H.264",
+        "h264_profile": "Main",
+        "max_fps": 20,
+        "bitrate_kbps": 3072,
+        "quality_control": "CBR",
+        "mjpeg_quality": 3,
+    },
+    "std720": {
+        "label": "标准 720P",
+        "width": 1280,
+        "height": 720,
+        "codec": "H.264",
+        "h264_profile": "Main",
+        "max_fps": 15,
+        "bitrate_kbps": 2048,
+        "quality_control": "CBR",
+        "mjpeg_quality": 4,
+    },
+    "eco720": {
+        "label": "省流 720P",
+        "width": 1280,
+        "height": 720,
+        "codec": "H.264",
+        "h264_profile": "Main",
+        "max_fps": 10,
+        "bitrate_kbps": 1024,
+        "quality_control": "CBR",
+        "mjpeg_quality": 5,
+    },
+}
+
 CONTINUOUS_SAFETY_TIMEOUT_SEC = 8.0
 IDLE_STOP_SEC = 15.0
 STREAM_STALL_TIMEOUT_SEC = 12.0
@@ -46,6 +113,22 @@ def stream_labels_for_channel(channel: int = 1) -> Dict[str, str]:
         f"{ch}03": f"第三码流 ({ch}03)",
         f"{ch}02": f"子码流 ({ch}02)",
     }
+
+
+def format_stream_label(
+    stream_id: str, width: str = "", height: str = "", channel: int = 1
+) -> str:
+    ch = max(1, int(channel))
+    role_map = {
+        f"{ch}01": "主码流",
+        f"{ch}03": "第三码流",
+        f"{ch}02": "子码流",
+    }
+    role = role_map.get(stream_id, f"码流 {stream_id}")
+    if width.isdigit() and height.isdigit():
+        w, h = int(width), int(height)
+        return f"{role} {h}P ({w}×{h})"
+    return stream_labels_for_channel(ch).get(stream_id, role)
 
 
 def allowed_streams_for_channel(channel: int = 1) -> Tuple[str, ...]:
@@ -147,7 +230,7 @@ def load_config(
     default_stream = str(raw["default_stream"])
     if default_stream not in valid_streams:
         default_stream = valid_streams[0]
-    mjpeg_quality = max(2, min(15, int(raw["mjpeg_quality"])))  # type: ignore[arg-type]
+    mjpeg_quality = max(1, min(15, int(raw["mjpeg_quality"])))  # type: ignore[arg-type]
     password = str(raw["password"])
     if not password and not allow_incomplete:
         raise RuntimeError(

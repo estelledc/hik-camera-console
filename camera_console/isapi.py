@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -19,6 +21,7 @@ from .config import (
     DEFAULT_SPECIAL_PRESETS,
     FORBIDDEN_ENDPOINTS,
     allowed_streams_for_channel,
+    format_stream_label,
     stream_labels_for_channel,
 )
 from .xml_utils import (
@@ -27,10 +30,12 @@ from .xml_utils import (
     parse_field_detection_xml,
     parse_line_detection_xml,
     parse_motion_detection_xml,
+    parse_stream_capabilities_xml,
     parse_xml,
     patch_field_detection_xml,
     patch_line_detection_xml,
     patch_motion_detection_xml,
+    patch_stream_video_xml,
     redact,
     safe_bool_str,
     safe_enum,
@@ -50,7 +55,8 @@ class HikISAPI:
         self.channel = cfg.channel
         self.base_url = f"http://{self.host}:{self.http_port}"
         self._lock = threading.Lock()
-        self._opener = self._build_opener()
+        self._config_gen = 0
+        self._tls = threading.local()
         self._caps_cache: Optional[Dict[str, Any]] = None
         self._caps_ts: float = 0.0
         self._auto_stop_timer: Optional[threading.Timer] = None
@@ -67,21 +73,36 @@ class HikISAPI:
             self.password = cfg.password
             self.channel = cfg.channel
             self.base_url = f"http://{self.host}:{self.http_port}"
-            self._opener = self._build_opener()
+            self._config_gen += 1
             self._caps_cache = None
             self._caps_ts = 0.0
         with self._timer_lock:
             self._moving = False
             self._move_gen += 1
 
-    def _build_opener(self) -> urllib.request.OpenerDirector:
+    @staticmethod
+    def _build_opener(
+        base_url: str, username: str, password: str
+    ) -> urllib.request.OpenerDirector:
         pw_mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        pw_mgr.add_password(None, f"{self.base_url}/", self.username, self.password)
+        pw_mgr.add_password(None, f"{base_url}/", username, password)
         # Always bypass system/env HTTP proxies for direct LAN camera communication.
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPDigestAuthHandler(pw_mgr),
         )
+
+    def _get_thread_opener(
+        self, gen: int, base_url: str, username: str, password: str, *, force_new: bool = False
+    ) -> urllib.request.OpenerDirector:
+        """Maintain one OpenerDirector per thread to avoid HTTPDigestAuthHandler races."""
+        cached_gen = getattr(self._tls, "gen", None)
+        opener: Optional[urllib.request.OpenerDirector] = getattr(self._tls, "opener", None)
+        if force_new or opener is None or cached_gen != gen:
+            opener = self._build_opener(base_url, username, password)
+            self._tls.gen = gen
+            self._tls.opener = opener
+        return opener
 
     def _request(
         self,
@@ -91,20 +112,13 @@ class HikISAPI:
         content_type: str = "application/xml; charset=utf-8",
         timeout: float = 4.5,
     ) -> Tuple[int, str, bytes]:
-        url = f"{self.base_url}{path}"
         headers: Dict[str, str] = {}
         if body is not None:
             headers["Content-Type"] = content_type
 
-        def attempt() -> Tuple[int, str, bytes]:
-            req = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with self._opener.open(req, timeout=timeout) as resp:
-                ctype = resp.headers.get("Content-Type", "")
-                return resp.status, ctype, resp.read()
-
         def read_http_error(err: urllib.error.HTTPError) -> str:
             try:
-                return err.read().decode("utf-8", errors="replace")[:240]
+                raw_txt = err.read().decode("utf-8", errors="replace")
             except Exception:
                 return str(err.reason)
             finally:
@@ -112,45 +126,68 @@ class HikISAPI:
                     err.close()
                 except Exception:
                     pass
+            # Extract concise Hikvision XML status fields if present
+            m_str = re.search(r"<statusString>([^<]+)</statusString>", raw_txt)
+            m_sub = re.search(r"<subStatusCode>([^<]+)</subStatusCode>", raw_txt)
+            if m_str or m_sub:
+                parts = [p for p in (m_str.group(1) if m_str else "", m_sub.group(1) if m_sub else "") if p]
+                return " / ".join(parts)
+            return raw_txt.strip()[:240] or str(err.reason)
 
         with self._lock:
             if not self.host or not self.password:
                 raise RuntimeError("尚未配置摄像头连接信息，请先在「设备」面板完成配置")
-            try:
-                return attempt()
-            except urllib.error.HTTPError as exc:
-                if exc.code == 401:
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
-                    # Rebuild digest opener once to handle stale nonce edge cases
-                    self._opener = self._build_opener()
-                    try:
-                        return attempt()
-                    except urllib.error.HTTPError as retry_exc:
-                        err_body = read_http_error(retry_exc)
-                        raise RuntimeError(
-                            redact(
-                                f"Camera HTTP {retry_exc.code} on {method} {path}: {err_body}",
-                                self.password,
-                            )
-                        ) from retry_exc
-                    except Exception as retry_exc:
-                        raise RuntimeError(
-                            redact(f"Camera request failed ({path}): {retry_exc}", self.password)
-                        ) from retry_exc
-                err_body = read_http_error(exc)
-                raise RuntimeError(
-                    redact(
-                        f"Camera HTTP {exc.code} on {method} {path}: {err_body}",
-                        self.password,
-                    )
-                ) from exc
-            except Exception as exc:
-                raise RuntimeError(
-                    redact(f"Camera request failed ({path}): {exc}", self.password)
-                ) from exc
+            base_url = self.base_url
+            username = self.username
+            password = self.password
+            gen = self._config_gen
+
+        opener = self._get_thread_opener(gen, base_url, username, password)
+        url = f"{base_url}{path}"
+
+        def attempt_with(active_opener: urllib.request.OpenerDirector) -> Tuple[int, str, bytes]:
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            with active_opener.open(req, timeout=timeout) as resp:
+                ctype = resp.headers.get("Content-Type", "")
+                return resp.status, ctype, resp.read()
+
+        try:
+            return attempt_with(opener)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                # Rebuild this thread's digest opener once to handle stale nonce edge cases
+                fresh_opener = self._get_thread_opener(
+                    gen, base_url, username, password, force_new=True
+                )
+                try:
+                    return attempt_with(fresh_opener)
+                except urllib.error.HTTPError as retry_exc:
+                    err_body = read_http_error(retry_exc)
+                    raise RuntimeError(
+                        redact(
+                            f"Camera HTTP {retry_exc.code} on {method} {path}: {err_body}",
+                            password,
+                        )
+                    ) from retry_exc
+                except Exception as retry_exc:
+                    raise RuntimeError(
+                        redact(f"Camera request failed ({path}): {retry_exc}", password)
+                    ) from retry_exc
+            err_body = read_http_error(exc)
+            raise RuntimeError(
+                redact(
+                    f"Camera HTTP {exc.code} on {method} {path}: {err_body}",
+                    password,
+                )
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                redact(f"Camera request failed ({path}): {exc}", password)
+            ) from exc
 
     def _get_xml(self, path: str, timeout: float = 4.0) -> Tuple[str, ET.Element]:
         _, _, raw = self._request("GET", path, timeout=timeout)
@@ -268,22 +305,106 @@ class HikISAPI:
             sid = xml_tag_text(ch, "h:id")
             if sid not in labels:
                 continue
+            width = xml_tag_text(ch, "h:Video/h:videoResolutionWidth")
+            height = xml_tag_text(ch, "h:Video/h:videoResolutionHeight")
             fps_val = round(xml_tag_int(ch, "h:Video/h:maxFrameRate", 0) / 100.0, 1)
+            qct = xml_tag_text(ch, "h:Video/h:videoQualityControlType") or "CBR"
+            cbr = xml_tag_text(ch, "h:Video/h:constantBitRate")
+            vbr = xml_tag_text(ch, "h:Video/h:vbrUpperCap")
+            bitrate = (vbr if qct.upper() == "VBR" and vbr else cbr) or vbr
             streams.append(
                 {
                     "id": sid,
-                    "label": labels[sid],
+                    "label": format_stream_label(sid, width, height, self.channel),
                     "enabled": xml_tag_text(ch, "h:enabled") == "true",
                     "codec": xml_tag_text(ch, "h:Video/h:videoCodecType"),
-                    "width": xml_tag_text(ch, "h:Video/h:videoResolutionWidth"),
-                    "height": xml_tag_text(ch, "h:Video/h:videoResolutionHeight"),
+                    "width": width,
+                    "height": height,
                     "max_fps": fps_val,
-                    "bitrate_kbps": xml_tag_text(ch, "h:Video/h:constantBitRate"),
+                    "bitrate_kbps": bitrate,
+                    "quality_control": qct,
+                    "h264_profile": xml_tag_text(ch, "h:Video/h:H264Profile"),
+                    "gov_length": xml_tag_int(ch, "h:Video/h:GovLength", 25),
                 }
             )
         order = {sid: idx for idx, sid in enumerate(allowed)}
         streams.sort(key=lambda s: order.get(s["id"], 99))
         return streams
+
+    def get_stream_capabilities(self, stream_id: str) -> Dict[str, Any]:
+        allowed = allowed_streams_for_channel(self.channel)
+        if stream_id not in allowed:
+            raise ValueError(f"不支持的码流: {stream_id}")
+        _, root = self._get_xml(f"/ISAPI/Streaming/channels/{stream_id}/capabilities")
+        caps = parse_stream_capabilities_xml(root)
+        caps["stream_id"] = stream_id
+        return caps
+
+    def update_stream_video(
+        self, stream_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        allowed = allowed_streams_for_channel(self.channel)
+        if stream_id not in allowed:
+            raise ValueError(f"不支持的码流: {stream_id}")
+        caps = self.get_stream_capabilities(stream_id)
+        updates: Dict[str, Any] = {}
+
+        if "width" in payload or "height" in payload:
+            w = safe_int(payload.get("width"), 160, 7680, "width")
+            h = safe_int(payload.get("height"), 120, 4320, "height")
+            valid_pairs = {(r["width"], r["height"]) for r in caps["resolutions"]}
+            if valid_pairs and (w, h) not in valid_pairs:
+                opts = ", ".join(f"{r['width']}×{r['height']}" for r in caps["resolutions"])
+                raise ValueError(f"码流 {stream_id} 不支持 {w}×{h}，仅支持：{opts}")
+            updates["width"] = w
+            updates["height"] = h
+
+        if "codec" in payload:
+            codec_opts = caps["codecs"] or ["H.264", "H.265"]
+            updates["codec"] = safe_enum(payload["codec"], codec_opts, "codec")
+
+        if "quality_control" in payload:
+            qct_opts = caps["quality_control_types"] or ["CBR", "VBR"]
+            updates["quality_control"] = safe_enum(
+                payload["quality_control"], qct_opts, "quality_control"
+            )
+
+        if "bitrate_kbps" in payload:
+            br_min = int(caps.get("bitrate_min", 32))
+            br_max = int(caps.get("bitrate_max", 16384))
+            updates["bitrate_kbps"] = safe_int(
+                payload["bitrate_kbps"], br_min, br_max, "bitrate_kbps"
+            )
+
+        if "max_fps" in payload:
+            fps_opts = caps["fps_options"] or [25.0, 20.0, 15.0, 10.0, 6.0]
+            try:
+                req_fps = float(payload["max_fps"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("无效的帧率 max_fps") from exc
+            nearest = min(fps_opts, key=lambda x: abs(x - req_fps))
+            updates["max_frame_rate_raw"] = int(round(nearest * 100))
+
+        if "h264_profile" in payload and payload["h264_profile"]:
+            prof_opts = caps["h264_profiles"] or ["Baseline", "Main", "High"]
+            updates["h264_profile"] = safe_enum(
+                payload["h264_profile"], prof_opts, "h264_profile"
+            )
+
+        if updates:
+            self._patch_xml(
+                f"/ISAPI/Streaming/channels/{stream_id}",
+                lambda txt: patch_stream_video_xml(txt, updates),
+            )
+
+        streams = self.get_streams()
+        current = next((s for s in streams if s["id"] == stream_id), None)
+        return {
+            "stream_id": stream_id,
+            "stream": current,
+            "streams": streams,
+            "capabilities": caps,
+        }
 
     # ------------------------------------------------------------------
     # PTZ & Presets
@@ -979,18 +1100,28 @@ class HikISAPI:
         sys_status = self.get_system_status()
         if "error" in sys_status and "Camera HTTP" not in str(sys_status["error"]):
             raise RuntimeError(str(sys_status["error"]))
-        return {
+        tasks: Dict[str, Callable[[], Any]] = {
+            "time": self.get_time_info,
+            "network": self.get_network_interfaces,
+            "image": self.get_image_settings,
+            "overlays": self.get_overlays,
+            "ptz_advanced": self.get_ptz_advanced,
+            "events": self.get_events_overview,
+            "audio": self.get_audio_info,
+            "storage": self.get_storage_info,
+        }
+        results: Dict[str, Any] = {
             "system": sys_status,
-            "time": self.get_time_info(),
-            "network": self.get_network_interfaces(),
-            "image": self.get_image_settings(),
-            "overlays": self.get_overlays(),
-            "ptz_advanced": self.get_ptz_advanced(),
-            "events": self.get_events_overview(),
-            "audio": self.get_audio_info(),
-            "storage": self.get_storage_info(),
             "forbidden_endpoints": list(FORBIDDEN_ENDPOINTS),
         }
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {key: pool.submit(fn) for key, fn in tasks.items()}
+            for key, fut in futs.items():
+                try:
+                    results[key] = fut.result()
+                except Exception:
+                    results[key] = [] if key == "network" else {}
+        return results
 
     # ------------------------------------------------------------------
     # Write Helpers (targeted read-back instead of full overview)
