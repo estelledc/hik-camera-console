@@ -295,6 +295,18 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("javascript", ctype)
 
+        # Verify ETag / 304 Not Modified and gzip compression on static assets
+        req_gz = urllib.request.Request(
+            self.base + "/static/app.js", headers={"Accept-Encoding": "gzip"}
+        )
+        with urllib.request.urlopen(req_gz, timeout=3.0) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+            etag = resp.headers.get("ETag")
+            self.assertTrue(etag)
+        code_304, _, _ = self._req("/static/app.js", headers={"If-None-Match": etag})
+        self.assertEqual(code_304, 304)
+
     def test_static_traversal_blocked(self) -> None:
         code, _, _ = self._req("/static/../config.local.json")
         self.assertIn(code, (403, 404))
@@ -925,6 +937,34 @@ class IsapiThreadSafetyTests(unittest.TestCase):
             isapi._config_gen, isapi.base_url, isapi.username, isapi.password
         )
         self.assertIsNot(opener_main, opener_after_reconfig)
+
+    def test_ptz_swr_cache_and_invalidation(self) -> None:
+        isapi = HikISAPI(AppConfig(host="192.168.1.10", password="secret"))
+        calls = []
+
+        def fake_get_root(_path: str, timeout: float = 3.0) -> ET.Element:
+            calls.append(1)
+            return ET.fromstring(
+                '<PTZStatus xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+                "<AbsoluteHigh><elevation>120</elevation><azimuth>450</azimuth>"
+                "<absoluteZoom>20</absoluteZoom></AbsoluteHigh></PTZStatus>"
+            )
+
+        isapi._get_xml_root = fake_get_root  # type: ignore[method-assign]
+        first = isapi.get_ptz_status()
+        self.assertEqual(first["azimuth_deg"], 45.0)
+        self.assertEqual(len(calls), 1)
+
+        # SWR within refresh window should return immediately without extra camera call
+        cached = isapi.get_ptz_status_swr(stale_ttl_sec=4.0, refresh_after_sec=10.0)
+        self.assertEqual(cached["azimuth_deg"], 45.0)
+        self.assertEqual(len(calls), 1)
+
+        # Invalidation forces a fresh fetch
+        isapi._invalidate_ptz_cache()
+        fresh = isapi.get_ptz_status_swr(stale_ttl_sec=4.0, refresh_after_sec=10.0)
+        self.assertEqual(fresh["azimuth_deg"], 45.0)
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

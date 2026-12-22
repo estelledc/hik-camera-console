@@ -110,6 +110,8 @@ class AppState:
             self.alerts.reconfigure(new_cfg)
             self.audio_worker.reconfigure(new_cfg)
             self.talk.reconfigure(new_cfg)
+        if new_cfg.is_configured:
+            self.isapi.prewarm()
 
     def capture_snapshot(self) -> Tuple[bytes, str]:
         ch = self.cfg.channel
@@ -501,15 +503,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             }
         )
 
-    def _get_status(self, _qs: Dict[str, list]) -> None:
+    def _get_status(self, qs: Dict[str, list]) -> None:
         app = self.server.app
         ptz_error = ""
         ptz_data: Optional[Dict[str, Any]] = None
+        use_swr = qs.get("swr", ["0"])[0] == "1"
         if not app.cfg.is_configured:
             ptz_error = "尚未配置摄像头连接信息"
         else:
             try:
-                ptz_data = app.isapi.get_ptz_status()
+                ptz_data = (
+                    app.isapi.get_ptz_status_swr()
+                    if use_swr
+                    else app.isapi.get_ptz_status(max_age_sec=0.3)
+                )
             except Exception as exc:
                 ptz_error = redact(str(exc), app.cfg.password)
         self._send_json(
@@ -1182,6 +1189,7 @@ def main() -> None:
     url = f"http://{cfg.listen_host}:{cfg.listen_port}"
     print(f"Hikvision Camera Console running at {url}", flush=True)
     if cfg.is_configured:
+        app.isapi.prewarm()
         print(
             f"Camera target: {cfg.host} (HTTP:{cfg.http_port}, RTSP:{cfg.rtsp_port})",
             flush=True,

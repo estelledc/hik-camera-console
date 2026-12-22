@@ -476,7 +476,7 @@
     state.pollInFlight = true;
     let nextDelay = 1500;
     try {
-      const data = await api("/api/status");
+      const data = await api("/api/status?swr=1");
       const wasServerDown = !state.serverOnline;
       state.serverOnline = true;
       state.configured = data.configured !== false;
@@ -729,28 +729,28 @@
     if (state.recording) {
       const dur = formatDuration(rec.duration_sec);
       topBtn.classList.add("recording");
-      if (topLabel) topLabel.textContent = dur;
-      else topBtn.textContent = `■ ${dur}`;
+      if (topLabel) setText(topLabel, dur);
+      else setText(topBtn, `■ ${dur}`);
       if (hudRec) hudRec.style.display = "inline-flex";
       if (tabDot) tabDot.classList.remove("hidden");
       mediaBtn.classList.add("btn-danger");
       mediaBtn.classList.remove("btn-primary");
-      mediaBtn.textContent = `停止录像 (${dur})`;
-      badge.textContent = "录像中";
-      detail.textContent = `正在录制 ${rec.filename} · ${formatBytes(rec.bytes)} (码流 ${rec.stream_id})`;
+      setText(mediaBtn, `停止录像 (${dur})`);
+      setText(badge, "录像中");
+      setText(detail, `正在录制 ${rec.filename} · ${formatBytes(rec.bytes)} (码流 ${rec.stream_id})`);
     } else {
       topBtn.classList.remove("recording");
-      if (topLabel) topLabel.textContent = "录像";
-      else topBtn.textContent = "● 录像";
+      if (topLabel) setText(topLabel, "录像");
+      else setText(topBtn, "● 录像");
       if (hudRec) hudRec.style.display = "none";
       if (tabDot) tabDot.classList.add("hidden");
       mediaBtn.classList.remove("btn-danger");
       mediaBtn.classList.add("btn-primary");
-      mediaBtn.textContent = "开始录像";
-      badge.textContent = "未录像";
-      detail.textContent = rec.error
+      setText(mediaBtn, "开始录像");
+      setText(badge, "未录像");
+      setText(detail, rec.error
         ? `上次录像异常: ${rec.error}`
-        : "采用 -c:v copy 分片 MP4 写入 recordings/，断电不损坏文件。";
+        : "采用 -c:v copy 分片 MP4 写入 recordings/，断电不损坏文件。");
     }
   }
 
@@ -763,17 +763,17 @@
     if (state.timelapseRunning) {
       btn.classList.add("btn-danger");
       btn.classList.remove("btn-primary");
-      btn.textContent = "停止定时抓拍";
-      badge.textContent = `已拍 ${tl.count} 张`;
-      detail.textContent = `每 ${tl.interval_sec} 秒自动抓拍 · 最近: ${tl.last_capture_time || "等待首次"} (${tl.last_filename || "--"})`;
+      setText(btn, "停止定时抓拍");
+      setText(badge, `已拍 ${tl.count} 张`);
+      setText(detail, `每 ${tl.interval_sec} 秒自动抓拍 · 最近: ${tl.last_capture_time || "等待首次"} (${tl.last_filename || "--"})`);
     } else {
       btn.classList.remove("btn-danger");
       btn.classList.add("btn-primary");
-      btn.textContent = "开始定时抓拍";
-      badge.textContent = "未运行";
-      detail.textContent = tl.error
+      setText(btn, "开始定时抓拍");
+      setText(badge, "未运行");
+      setText(detail, tl.error
         ? `定时抓拍异常: ${tl.error}`
-        : "自动将高清抓拍写入 captures/。";
+        : "自动将高清抓拍写入 captures/。");
     }
   }
 
@@ -1115,13 +1115,13 @@
       parts.push("未开启对讲");
     }
     const statusEl = $("audioLiveStatus");
-    if (statusEl) statusEl.textContent = parts.join(" / ");
+    if (statusEl) setText(statusEl, parts.join(" / "));
     $("listenBtn")?.classList.toggle("listening", state.listening);
     $("cardListenBtn")?.classList.toggle("listening", state.listening);
-    if ($("cardListenBtn")) $("cardListenBtn").textContent = state.listening ? "停止监听" : "开启监听";
+    if ($("cardListenBtn")) setText($("cardListenBtn"), state.listening ? "停止监听" : "开启监听");
     $("talkBtn")?.classList.toggle("talking", state.talking);
     $("cardTalkBtn")?.classList.toggle("talking", state.talking);
-    if ($("cardTalkBtn")) $("cardTalkBtn").textContent = state.talking ? "停止对讲" : "开始对讲";
+    if ($("cardTalkBtn")) setText($("cardTalkBtn"), state.talking ? "停止对讲" : "开始对讲");
   }
 
   function stopListening() {

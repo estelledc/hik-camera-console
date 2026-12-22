@@ -436,6 +436,7 @@ input.ctrl:focus {
   flex-direction: column;
   min-height: 0;
   box-shadow: var(--shadow-md);
+  contain: layout paint;
 }
 
 .viewport {
@@ -448,6 +449,7 @@ input.ctrl:focus {
   display: grid;
   place-items: center;
   overflow: hidden;
+  contain: layout paint;
 }
 
 .viewport img {
@@ -457,6 +459,7 @@ input.ctrl:focus {
   display: block;
   user-select: none;
   -webkit-user-drag: none;
+  transform: translateZ(0);
 }
 
 .viewport.alert-flash {
@@ -491,10 +494,8 @@ input.ctrl:focus {
   gap: 6px;
   padding: 4px 10px;
   border-radius: 7px;
-  background: rgba(8, 11, 16, 0.72);
+  background: rgba(8, 11, 16, 0.84);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   font-family: var(--mono);
   font-size: 11px;
   color: #e2ecf8;
@@ -599,7 +600,14 @@ input.ctrl:focus {
   transition: opacity 0.22s ease;
   z-index: 6;
 }
-.stream-overlay.hidden { opacity: 0; }
+.stream-overlay.hidden {
+  opacity: 0;
+  visibility: hidden;
+  backdrop-filter: none;
+}
+.stream-overlay.hidden .overlay-spinner {
+  animation: none;
+}
 .stream-overlay .title {
   font-size: 14px;
   color: var(--text);

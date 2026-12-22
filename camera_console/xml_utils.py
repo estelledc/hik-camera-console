@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from typing import Any, Collection, Dict, List, Optional, Tuple
@@ -12,6 +13,14 @@ from xml.sax.saxutils import escape as xml_escape
 HIK_NS = "http://www.hikvision.com/ver20/XMLSchema"
 NS = {"h": HIK_NS}
 ET.register_namespace("", HIK_NS)
+_NON_HEX_RE = re.compile(r"[^0-9a-f]")
+_XMLNS_ATTR_RE = re.compile(r'\s+xmlns="[^"]*"')
+
+
+@functools.lru_cache(maxsize=128)
+def _tag_replace_pattern(tag: str) -> re.Pattern[str]:
+    escaped = re.escape(tag)
+    return re.compile(rf"(<{escaped}(?:\s[^>]*)?>)(.*?)(</{escaped}>)", re.DOTALL)
 
 
 def redact(text: str, secret: str) -> str:
@@ -55,9 +64,7 @@ def set_xml_tag_text(
         pos = text.find(after_marker)
         if pos >= 0:
             start_idx = pos
-    pattern = re.compile(
-        rf"(<{re.escape(tag)}(?:\s[^>]*)?>)(.*?)(</{re.escape(tag)}>)", re.DOTALL
-    )
+    pattern = _tag_replace_pattern(tag)
     head = text[:start_idx]
     tail = text[start_idx:]
     escaped_val = xml_escape(str(value))
@@ -294,7 +301,7 @@ def _serialize_xml_like(orig_text: str, root: ET.Element) -> str:
     body = ET.tostring(root, encoding="unicode")
     # If original root had no xmlns, strip any accidental xmlns declaration
     if 'xmlns="' not in orig_text[:300]:
-        body = re.sub(r'\s+xmlns="[^"]*"', "", body)
+        body = _XMLNS_ATTR_RE.sub("", body)
     if has_decl:
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + body
     return body
@@ -306,7 +313,7 @@ def decode_motion_grid(
     """Decode Hikvision hex gridMap into a rows x cols matrix of 0/1 ints."""
     hex_per_row = (cols + 3) // 4
     row_bits = hex_per_row * 4
-    cleaned = "".join(ch for ch in (grid_hex or "").strip().lower() if ch in "0123456789abcdef")
+    cleaned = _NON_HEX_RE.sub("", (grid_hex or "").strip().lower())
     matrix: List[List[int]] = []
     for r in range(rows):
         start = r * hex_per_row

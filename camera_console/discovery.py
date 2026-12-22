@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import platform
 import re
@@ -38,8 +39,14 @@ HIKVISION_OUI_PREFIXES = (
 )
 
 
+_NON_HEX_MAC_RE = re.compile(r"[^0-9a-fA-F]")
+_IFCONFIG_HDR_RE = re.compile(r"^([a-zA-Z0-9]+):\s+flags=\d+<([^>]*)>")
+_IFCONFIG_INET_RE = re.compile(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)\s+")
+_ARP_LINE_RE = re.compile(r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]+)")
+
+
 def normalize_mac(mac: str) -> str:
-    cleaned = re.sub(r"[^0-9a-fA-F]", "", mac or "").lower()
+    cleaned = _NON_HEX_MAC_RE.sub("", mac or "").lower()
     if len(cleaned) != 12:
         return (mac or "").strip().lower()
     return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
@@ -58,7 +65,7 @@ def _list_physical_ipv4_interfaces() -> List[Tuple[str, int, str]]:
         current_if = ""
         is_up = False
         for line in out.splitlines():
-            m = re.match(r"^([a-zA-Z0-9]+):\s+flags=\d+<([^>]*)>", line)
+            m = _IFCONFIG_HDR_RE.match(line)
             if m:
                 current_if = m.group(1)
                 flags = m.group(2).split(",")
@@ -68,7 +75,7 @@ def _list_physical_ipv4_interfaces() -> List[Tuple[str, int, str]]:
                 continue
             if current_if.startswith(("lo", "utun", "awdl", "llw", "anpi", "ap", "bridge", "gif", "stf")):
                 continue
-            m_inet = re.match(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)\s+", line)
+            m_inet = _IFCONFIG_INET_RE.match(line)
             if m_inet:
                 ip_str = m_inet.group(1)
                 try:
@@ -238,7 +245,7 @@ def _discover_arp(target_mac: str = "") -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     seen = set()
     for line in out.splitlines():
-        m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]+)", line)
+        m = _ARP_LINE_RE.search(line)
         if not m:
             continue
         ip_str = m.group(1)
@@ -274,12 +281,18 @@ def _discover_arp(target_mac: str = "") -> List[Dict[str, Any]]:
 def discover_cameras(
     timeout: float = 2.0, target_mac: str = ""
 ) -> List[Dict[str, Any]]:
-    """Discover Hikvision cameras on LAN via SADP multicast and ARP fallback."""
+    """Discover Hikvision cameras on LAN via SADP multicast and ARP fallback in parallel."""
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="discover") as pool:
+        f_sadp = pool.submit(_discover_sadp, timeout)
+        f_arp = pool.submit(_discover_arp, target_mac)
+        sadp_items = f_sadp.result()
+        arp_items = f_arp.result()
+
     merged: Dict[str, Dict[str, Any]] = {}
-    for item in _discover_sadp(timeout=timeout):
+    for item in sadp_items:
         key = item["mac"] or item["host"]
         merged[key] = item
-    for item in _discover_arp(target_mac=target_mac):
+    for item in arp_items:
         key = item["mac"] or item["host"]
         if key not in merged:
             merged[key] = item

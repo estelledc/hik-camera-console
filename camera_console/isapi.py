@@ -157,6 +157,11 @@ class HikISAPI:
         self._device_info_ts: float = 0.0
         self._stream_caps_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._bool_caps_cache: Dict[str, Tuple[float, Tuple[List[str], List[str]]]] = {}
+        self._ptz_lock = threading.Lock()
+        self._ptz_cache: Optional[Dict[str, Any]] = None
+        self._ptz_ts: float = 0.0
+        self._ptz_inflight: Optional[threading.Event] = None
+        self._ptz_last_err: Optional[Exception] = None
         self._auto_stop_timer: Optional[threading.Timer] = None
         self._timer_lock = threading.Lock()
         self._moving = False
@@ -203,9 +208,36 @@ class HikISAPI:
             self._digest_nc = 0
             self._digest_gen = -1
         self._drain_pool()
+        self._invalidate_ptz_cache()
         with self._timer_lock:
             self._moving = False
             self._move_gen += 1
+
+    def _invalidate_ptz_cache(self) -> None:
+        with self._ptz_lock:
+            self._ptz_ts = 0.0
+            self._ptz_cache = None
+            self._ptz_last_err = None
+
+    def prewarm(self) -> None:
+        """Warm Digest nonce, capabilities, device info, and PTZ cache asynchronously."""
+        with self._lock:
+            if not self.host or not self.password:
+                return
+
+        def _warm() -> None:
+            try:
+                # First request primes Digest challenge; remaining two reuse it in parallel
+                self.get_capabilities()
+                pool = self._get_executor()
+                f1 = pool.submit(self.get_device_info)
+                f2 = pool.submit(self.get_ptz_status)
+                f1.result()
+                f2.result()
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm, name="isapi-prewarm", daemon=True).start()
 
     def get_cached_digest_challenge(self) -> Optional[Dict[str, str]]:
         """Return a copy of the cached Digest challenge if fresh for current config."""
@@ -395,6 +427,13 @@ class HikISAPI:
     def _get_xml(self, path: str, timeout: float = 4.0) -> Tuple[str, ET.Element]:
         _, _, raw = self._request("GET", path, timeout=timeout)
         return parse_xml(raw)
+
+    def _get_xml_root(self, path: str, timeout: float = 4.0) -> ET.Element:
+        _, _, raw = self._request("GET", path, timeout=timeout)
+        try:
+            return ET.fromstring(raw)
+        except ET.ParseError:
+            return ET.fromstring(raw.decode("utf-8", errors="replace"))
 
     def _put_xml(self, path: str, text: str, timeout: float = 4.0) -> None:
         self._request("PUT", path, body=text.encode("utf-8"), timeout=timeout)
@@ -654,24 +693,95 @@ class HikISAPI:
     # PTZ & Presets
     # ------------------------------------------------------------------
 
-    def get_ptz_status(self) -> Dict[str, Any]:
-        _, root = self._get_xml(
-            f"/ISAPI/PTZCtrl/channels/{self.channel}/status", timeout=3.0
-        )
-        elev = xml_tag_int(root, "h:AbsoluteHigh/h:elevation", 0)
-        azim = xml_tag_int(root, "h:AbsoluteHigh/h:azimuth", 0)
-        zoom = xml_tag_int(root, "h:AbsoluteHigh/h:absoluteZoom", 10)
-        with self._timer_lock:
-            moving = self._moving
-        return {
-            "azimuth_raw": azim,
-            "elevation_raw": elev,
-            "zoom_raw": zoom,
-            "azimuth_deg": round(azim / 10.0, 1),
-            "elevation_deg": round(elev / 10.0, 1),
-            "zoom_x": round(zoom / 10.0, 1),
-            "moving": moving,
-        }
+    def get_ptz_status(self, max_age_sec: float = 0.0) -> Dict[str, Any]:
+        now = time.monotonic()
+        wait_ev: Optional[threading.Event] = None
+        with self._ptz_lock:
+            if (
+                max_age_sec > 0
+                and self._ptz_cache is not None
+                and (now - self._ptz_ts) <= max_age_sec
+            ):
+                snap = dict(self._ptz_cache)
+                with self._timer_lock:
+                    snap["moving"] = self._moving
+                return snap
+            if self._ptz_inflight is not None:
+                wait_ev = self._ptz_inflight
+            else:
+                self._ptz_inflight = threading.Event()
+                self._ptz_last_err = None
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=3.5)
+            with self._ptz_lock:
+                if self._ptz_cache is not None and self._ptz_ts > 0:
+                    snap = dict(self._ptz_cache)
+                    with self._timer_lock:
+                        snap["moving"] = self._moving
+                    return snap
+                if self._ptz_last_err is not None:
+                    raise self._ptz_last_err
+
+        try:
+            root = self._get_xml_root(
+                f"/ISAPI/PTZCtrl/channels/{self.channel}/status", timeout=3.0
+            )
+            elev = xml_tag_int(root, "h:AbsoluteHigh/h:elevation", 0)
+            azim = xml_tag_int(root, "h:AbsoluteHigh/h:azimuth", 0)
+            zoom = xml_tag_int(root, "h:AbsoluteHigh/h:absoluteZoom", 10)
+            with self._timer_lock:
+                moving = self._moving
+            data = {
+                "azimuth_raw": azim,
+                "elevation_raw": elev,
+                "zoom_raw": zoom,
+                "azimuth_deg": round(azim / 10.0, 1),
+                "elevation_deg": round(elev / 10.0, 1),
+                "zoom_x": round(zoom / 10.0, 1),
+                "moving": moving,
+            }
+            with self._ptz_lock:
+                self._ptz_cache = data
+                self._ptz_ts = time.monotonic()
+                self._ptz_last_err = None
+            return dict(data)
+        except Exception as exc:
+            with self._ptz_lock:
+                self._ptz_last_err = exc
+            raise
+        finally:
+            with self._ptz_lock:
+                ev = self._ptz_inflight
+                self._ptz_inflight = None
+                if ev is not None:
+                    ev.set()
+
+    def get_ptz_status_swr(
+        self, stale_ttl_sec: float = 4.0, refresh_after_sec: float = 0.8
+    ) -> Dict[str, Any]:
+        """Stale-while-revalidate PTZ status for non-blocking UI polling."""
+        now = time.monotonic()
+        trigger_refresh = False
+        with self._ptz_lock:
+            if self._ptz_cache is not None and self._ptz_ts > 0:
+                age = now - self._ptz_ts
+                if age <= stale_ttl_sec:
+                    snap = dict(self._ptz_cache)
+                    if age >= refresh_after_sec and self._ptz_inflight is None:
+                        trigger_refresh = True
+                    with self._timer_lock:
+                        snap["moving"] = self._moving
+                    if trigger_refresh:
+                        self._get_executor().submit(self._refresh_ptz_quiet)
+                    return snap
+        return self.get_ptz_status(max_age_sec=0.3)
+
+    def _refresh_ptz_quiet(self) -> None:
+        try:
+            self.get_ptz_status(max_age_sec=0.0)
+        except Exception:
+            pass
 
     def _validate_preset_id(
         self, preset_id: Any, *, action: str, allow_special: bool = False
@@ -761,6 +871,7 @@ class HikISAPI:
             my_gen = self._move_gen
 
         self._send_continuous_xml(pan, tilt, zoom)
+        self._invalidate_ptz_cache()
         if duration_ms is not None:
             delay = max(
                 0.05, min(CONTINUOUS_SAFETY_TIMEOUT_SEC, float(duration_ms) / 1000.0)
@@ -798,6 +909,7 @@ class HikISAPI:
         try:
             self._send_continuous_xml(0, 0, 0, timeout=timeout)
         finally:
+            self._invalidate_ptz_cache()
             with self._timer_lock:
                 self._moving = False
 
@@ -826,6 +938,7 @@ class HikISAPI:
         self._put_xml(
             f"/ISAPI/PTZCtrl/channels/{self.channel}/absolute", xml, timeout=4.0
         )
+        self._invalidate_ptz_cache()
         with self._timer_lock:
             self._moving = False
         return {
@@ -845,6 +958,7 @@ class HikISAPI:
             body=b"",
             timeout=4.0,
         )
+        self._invalidate_ptz_cache()
         with self._timer_lock:
             self._moving = False
 
@@ -894,6 +1008,7 @@ class HikISAPI:
         self._put_xml(
             f"/ISAPI/PTZCtrl/channels/{self.channel}/position3D", xml, timeout=4.0
         )
+        self._invalidate_ptz_cache()
         with self._timer_lock:
             self._moving = False
         return {"start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey}

@@ -108,7 +108,7 @@
     <!-- Left Live Monitor Stage -->
     <section class="stage-card">
       <div class="viewport" id="viewport">
-        <img id="liveImg" src="/stream.mjpg" alt="实时画面" draggable="false">
+        <img id="liveImg" src="/stream.mjpg" alt="实时画面" draggable="false" decoding="async">
         <div class="crosshair" id="crosshair"></div>
         <svg class="zone-layer" id="zoneLayer" aria-hidden="true"></svg>
         <div class="box3d-layer" id="box3dLayer"><div class="box3d-rect" id="box3dRect"></div></div>
@@ -829,6 +829,6 @@
   </div>
 </div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js" defer></script>
 </body>
 </html>

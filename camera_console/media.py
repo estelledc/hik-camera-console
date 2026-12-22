@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime
+import heapq
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -402,30 +404,32 @@ def list_media_files(
 ) -> List[Dict[str, Any]]:
     if not directory.is_dir():
         return []
-    items: List[Tuple[float, Dict[str, Any]]] = []
-    for entry in directory.iterdir():
-        if not entry.is_file():
-            continue
-        if entry.suffix.lower() not in allowed_exts:
-            continue
-        try:
-            st = entry.stat()
-        except OSError:
-            continue
-        items.append(
-            (
-                st.st_mtime,
-                {
-                    "name": entry.name,
-                    "bytes": st.st_size,
-                    "mtime": datetime.fromtimestamp(st.st_mtime).strftime(
-                        "%Y-%m-%d %H:%M:%S"
-                    ),
-                },
-            )
-        )
-    items.sort(key=lambda x: x[0], reverse=True)
-    return [item for _, item in items[:limit]]
+    items: List[Tuple[float, str, int]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                dot = name.rfind(".")
+                if dot < 0 or name[dot:].lower() not in allowed_exts:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                items.append((st.st_mtime, name, st.st_size))
+    except OSError:
+        return []
+    top = heapq.nlargest(limit, items, key=lambda x: x[0])
+    return [
+        {
+            "name": name,
+            "bytes": size,
+            "mtime": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        for mtime, name, size in top
+    ]
 
 
 def resolve_safe_media_path(
