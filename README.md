@@ -215,6 +215,19 @@ Primarily tested on **Hikvision `DS-2DC2204IW-DE3/W`** (firmware `V5.4.22`), and
 
 See [CAPABILITIES.md](CAPABILITIES.md) for the full 53-endpoint hardware test report and troubleshooting notes (DHCP recovery, TUN/proxy coexistence, 10 Mbps half-duplex links, special characters in passwords).
 
+### Real-World Hardware Benchmarks (`DS-2DC2204IW-DE3/W`)
+
+Full quantitative tables and charts are documented in [BENCHMARKS.md](BENCHMARKS.md):
+
+| Benchmark | Measured Result | Practical Takeaway |
+| --- | --- | --- |
+| **API Latency** | `/api/status` p50 **`0.41 ms`**; `/api/snapshot` p50 **`720.63 ms`** | Use `/stream.mjpg` for continuous frames and `/api/status` for high-rate telemetry |
+| **PTZ Step Settling** | Pan `10°/30°/60°`: **`0.94s / 1.27s / 2.01s`**; Zoom `1×→4×`: **`3.45s`** | Optical zoom dominates transition latency; cluster patrols by similar zoom levels |
+| **Motion Blur vs Hold** | Continuous pan Laplacian **`84.0`** vs settled **`497.3` (5.92×)** | Use step-and-hold rather than continuous tracking for crisp inspection/OCR |
+| **Zoom Geometry & Backlash** | Nominal `4.0×` → **`2.53×`** actual SIFT scale; **`~58 px` H / `~46 px` V** backlash at `0.0°` encoder error | Calibrate zoom non-linearity empirically; approach presets from one direction to cancel gear backlash |
+| **Optical Zoom & AF Window** | `4×` optical gives **`19.1×`** sharpness over `1×` digital crop; AF dips at `+0.87s` and settles at **`+2.4s`** | Wait `≥ 2.4s` after large zoom jumps before capturing crisp inspection frames |
+| **Backlit ISP & Bitrate** | `WDR=90`: dark luma **`+41.5%`**, ORB **`+29.5%`**; `1080p@1024kbps` saves **75%** bandwidth at **SSIM `0.9766`** | Prefer `1080p@1024kbps` over `720p@1024kbps` (`-15.1%` features) on 10 Mbps half-duplex links |
+
 ---
 
 ## Development & Testing
