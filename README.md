@@ -78,7 +78,7 @@ Copy `config.example.json` to `config.local.json` (optional; the UI creates it a
 | `HIK_LISTEN_HOST` | `listen_host` | `127.0.0.1` | Local HTTP bind address (keep loopback for safety) |
 | `HIK_PORT` | `listen_port` | `8765` | Local HTTP listen port |
 | `HIK_STREAM` | `default_stream` | `101` | Default RTSP stream (`101`/`103`/`102`) |
-| `HIK_MJPEG_QUALITY` | `mjpeg_quality` | `4` | `ffmpeg -q:v` MJPEG quality (`1` best – `15` smallest) |
+| `HIK_MJPEG_QUALITY` | `mjpeg_quality` | `2` | `ffmpeg -q:v` MJPEG quality (`1` best – `15` smallest) |
 | `HIK_MAC` | `mac` | *(empty)* | Saved camera MAC for highlighting during DHCP recovery |
 | `HIK_FFMPEG` | — | auto-detect | Explicit path to `ffmpeg` executable |
 
@@ -110,9 +110,9 @@ printf '%s\n' "$CAMERA_PASS" | ./hikctl.py config set --host 192.168.1.64 --pass
 ./hikctl.py preset goto 1
 ./hikctl.py patrol save 1 --name "Entry Patrol" --presets 1,2@20/15
 
-# Stream quality presets & encoding control
+# Stream quality presets & encoding control (hd1080_264 = recommended 1080p @ 1024 kbps sweet spot)
 ./hikctl.py stream quality get --pretty
-./hikctl.py stream quality preset fine1080_265
+./hikctl.py stream quality preset hd1080_264
 
 # High-res snapshot, lossless MP4 recording, timelapse & two-way audio playback
 ./hikctl.py snapshot save --out ./latest.jpg
@@ -226,7 +226,19 @@ Full quantitative tables and charts are documented in [BENCHMARKS.md](BENCHMARKS
 | **Motion Blur vs Hold** | Continuous pan Laplacian **`84.0`** vs settled **`497.3` (5.92×)** | Use step-and-hold rather than continuous tracking for crisp inspection/OCR |
 | **Zoom Geometry & Backlash** | Nominal `4.0×` → **`2.53×`** actual SIFT scale; **`~58 px` H / `~46 px` V** backlash at `0.0°` encoder error | Calibrate zoom non-linearity empirically; approach presets from one direction to cancel gear backlash |
 | **Optical Zoom & AF Window** | `4×` optical gives **`19.1×`** sharpness over `1×` digital crop; AF dips at `+0.87s` and settles at **`+2.4s`** | Wait `≥ 2.4s` after large zoom jumps before capturing crisp inspection frames |
-| **Backlit ISP & Bitrate** | `WDR=90`: dark luma **`+41.5%`**, ORB **`+29.5%`**; `1080p@1024kbps` saves **75%** bandwidth at **SSIM `0.9766`** | Prefer `1080p@1024kbps` over `720p@1024kbps` (`-15.1%` features) on 10 Mbps half-duplex links |
+| **Backlit ISP & Bitrate** | `WDR=90`: dark luma **`+41.5%`**, ORB **`+29.5%`**; `1080p@1024kbps` saves **75%** bandwidth at **SSIM `0.9766`** | Prefer `1080p@1024kbps` (`hd1080_264`, now the default recommended preset) over `720p@1024kbps` (`-15.1%` features) on 10 Mbps half-duplex links |
+
+### Known Limitations & Hardware Caveats
+
+Real-world hardware testing uncovered the following physical, network, and firmware boundaries that users and downstream vision/agent pipelines should design around (full details in [BENCHMARKS.md](BENCHMARKS.md) and [CAPABILITIES.md](CAPABILITIES.md)):
+
+- **Slow optical zoom actuator**: `1×→4×` optical zoom takes **`3.45 s`** (slower than a `60°` pan at `2.01 s`), making large zoom jumps unsuitable for sub-second continuous tracking.
+- **Non-linear nominal zoom**: ISAPI `zoom_x=4.0` corresponds to only **`2.53×`** actual geometric scale (`-36.8%`); do not plug nominal `zoom_x` directly into linear pinhole projection models without empirical calibration.
+- **Unreported gear backlash**: Encoder readback reports `0.0°` error on repeated returns, yet image registration reveals **`~58 px` horizontal** and **`~46 px` vertical** mechanical backlash; open-loop `ptz goto` cannot guarantee pixel-level repeatability without single-direction approach or visual closed-loop correction.
+- **Post-zoom autofocus hunting trough**: Under `SEMIAUTOMATIC` focus, `4×` zoom drops into a blur dip at **`+0.87 s`** before converging at **`≥ 2.4 s`**—capturing immediately after arrival yields blurry frames.
+- **Inverted-mount 3D box vertical offset**: When mounted inverted (`flip_style=CENTER`), native `/api/ptz/3d` centers accurately horizontally but exhibits a systematic vertical offset.
+- **Slow snapshot & substream switching on 10 Mbps half-duplex links**: `/api/snapshot` has `p50 = 720.6 ms` (never poll it at high FPS—consume `/stream.mjpg` instead); switching to substreams `102`/`103` cold-starts in `6–8 s`.
+- **Firmware ISAPI quirks & single-camera scope**: On `V5.4.22`, sending `hlc_enabled=true` together with `hlc_level` returns `502` (send `hlc_enabled` alone); `BLC` and `tamperDetection` writes do not persist; 11 ISAPI paths return `403 Forbidden`; ONVIF is disabled on this firmware; hardware genlock/multi-camera frame sync is not built in (use external RTCP SR synchronization for multi-camera rigs).
 
 ---
 

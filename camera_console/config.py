@@ -24,7 +24,7 @@ DEFAULT_SPECIAL_PRESETS = frozenset(
 DANGEROUS_PRESET_ID = 94
 
 STREAM_LABELS: Dict[str, str] = {
-    "101": "高清 720P (1280×720)",
+    "101": "主码流 1080P (1920×1080)",
     "103": "均衡 576P (704×576)",
     "102": "流畅 288P (352×288)",
 }
@@ -52,13 +52,13 @@ QUALITY_PRESETS: Dict[str, Dict[str, Any]] = {
         "mjpeg_quality": 2,
     },
     "hd1080_264": {
-        "label": "超清 1080P (H.264)",
+        "label": "推荐 1080P (1M 甜点)",
         "width": 1920,
         "height": 1080,
         "codec": "H.264",
         "h264_profile": "High",
         "max_fps": 20,
-        "bitrate_kbps": 4096,
+        "bitrate_kbps": 1024,
         "quality_control": "CBR",
         "mjpeg_quality": 2,
     },
@@ -161,7 +161,7 @@ class AppConfig:
     listen_host: str = "127.0.0.1"
     listen_port: int = 8765
     default_stream: str = "101"
-    mjpeg_quality: int = 4
+    mjpeg_quality: int = 2
     mac: str = ""
 
     @property
@@ -199,7 +199,7 @@ def load_config(
         "listen_host": "127.0.0.1",
         "listen_port": 8765,
         "default_stream": "101",
-        "mjpeg_quality": 4,
+        "mjpeg_quality": 2,
         "mac": "",
     }
     if config_path.exists():

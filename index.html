@@ -39,8 +39,8 @@
         <select class="ctrl ctrl-select ctrl-quality" id="quickQualitySelect" title="快捷切换主码流画质档位">
           <option value="">画质档位</option>
           <option value="ultra1080">极限原画 1080P · 8M</option>
-          <option value="fine1080_265">极清 1080P (推荐) · 4M</option>
-          <option value="hd1080_264">超清 1080P · H.264</option>
+          <option value="fine1080_265">极清 1080P · H.265 · 4M</option>
+          <option value="hd1080_264">推荐 1080P (甜点) · H.264 · 1M</option>
           <option value="hd960">高清 960P · 4:3</option>
           <option value="std720">标准 720P · 2M</option>
           <option value="eco720">省流 720P · 1M</option>
@@ -315,13 +315,15 @@
               <button type="button" class="q-preset" data-preset="fine1080_265" title="1920×1080 · H.265 · 25fps · 4096kbps · MJPEG Q=2">
                 <span class="q-preset-head">
                   <span class="q-preset-name">极清 1080P</span>
-                  <span class="q-tag rec">推荐</span>
                 </span>
                 <span class="q-preset-meta">H.265 · 25fps · 4M · Q2</span>
               </button>
-              <button type="button" class="q-preset" data-preset="hd1080_264" title="1920×1080 · H.264 High · 20fps · 4096kbps · MJPEG Q=2">
-                <span class="q-preset-head"><span class="q-preset-name">超清 1080P</span></span>
-                <span class="q-preset-meta">H.264 · 20fps · 4M · Q2</span>
+              <button type="button" class="q-preset" data-preset="hd1080_264" title="1920×1080 · H.264 High · 20fps · 1024kbps · MJPEG Q=2（10M半双工实测甜点，省75%带宽、SSIM 0.977、特征点零损失）">
+                <span class="q-preset-head">
+                  <span class="q-preset-name">推荐 1080P (甜点)</span>
+                  <span class="q-tag rec">推荐</span>
+                </span>
+                <span class="q-preset-meta">H.264 · 20fps · 1M · Q2</span>
               </button>
               <button type="button" class="q-preset" data-preset="hd960" title="1280×960 · H.264 Main · 20fps · 3072kbps · MJPEG Q=3">
                 <span class="q-preset-head"><span class="q-preset-name">高清 960P (4:3)</span></span>
@@ -363,7 +365,7 @@
               </div>
               <div class="field">
                 <label for="svBitrateInput">码率 (kbps)</label>
-                <input class="ctrl" id="svBitrateInput" type="number" min="32" max="16384" step="128" value="4096">
+                <input class="ctrl" id="svBitrateInput" type="number" min="32" max="16384" step="128" value="1024">
               </div>
               <div class="field">
                 <label for="svQctSelect">码率控制</label>
@@ -375,10 +377,10 @@
             </div>
             <div class="slider-row spaced-sm">
               <label for="svMjpegQ">预览质量 Q</label>
-              <input type="range" id="svMjpegQ" min="1" max="10" value="4">
-              <span class="val" id="svMjpegQVal">4</span>
+              <input type="range" id="svMjpegQ" min="1" max="10" value="2">
+              <span class="val" id="svMjpegQVal">2</span>
             </div>
-            <div class="note-inline">预览质量 Q 越小越清晰（1 最高、2 推荐、4 均衡）；若网口为 10M 半双工建议码率 ≤ 4096 kbps。</div>
+            <div class="note-inline">预览质量 Q 越小越清晰（1 最高、2 推荐、4 均衡）；实测 10M 半双工网口下 1080P @ 1024 kbps 为带宽甜点（省 75% 带宽、SSIM 0.977、特征点零损失），高频取帧请走 /stream.mjpg 而非 /api/snapshot。</div>
             <button type="button" class="btn btn-primary btn-block spaced-sm" id="applyStreamVideoBtn">应用画质与码流设置</button>
           </section>
 
