@@ -40,6 +40,7 @@ class RTSPMjpegWorker:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._latest_frame: Optional[bytes] = None
+        self._latest_mjpeg_part: Optional[bytes] = None
         self._frame_seq = 0
         self._last_frame_ts = 0.0
         self._frame_times: Deque[float] = deque(maxlen=40)
@@ -67,6 +68,7 @@ class RTSPMjpegWorker:
                 self._stream_id = cfg.default_stream if cfg.default_stream in valid else valid[0]
             self._restart_generation += 1
             self._latest_frame = None
+            self._latest_mjpeg_part = None
             self._last_frame_ts = 0.0
             self._frame_times.clear()
             proc = self._proc
@@ -105,11 +107,11 @@ class RTSPMjpegWorker:
             "-thread_type",
             "slice",
             "-threads",
-            "1",
+            "2",
             "-analyzeduration",
-            "200000",
+            "150000",
             "-probesize",
-            "131072",
+            "65536",
             "-rtsp_transport",
             "tcp",
         ]
@@ -193,6 +195,7 @@ class RTSPMjpegWorker:
             self._stream_id = stream_id
             self._restart_generation += 1
             self._latest_frame = None
+            self._latest_mjpeg_part = None
             self._last_frame_ts = 0.0
             self._frame_times.clear()
             self._state = "connecting" if self._configured else "unconfigured"
@@ -258,6 +261,10 @@ class RTSPMjpegWorker:
         with self._lock:
             return self._frame_seq, self._latest_frame
 
+    def get_latest_mjpeg_part_with_seq(self) -> Tuple[int, Optional[bytes]]:
+        with self._lock:
+            return self._frame_seq, self._latest_mjpeg_part
+
     def wait_next_frame(
         self, last_seq: int, timeout: float = 2.0
     ) -> Tuple[int, Optional[bytes]]:
@@ -266,6 +273,16 @@ class RTSPMjpegWorker:
                 self._cond.wait(timeout=timeout)
             if self._frame_seq != last_seq and self._latest_frame is not None:
                 return self._frame_seq, self._latest_frame
+            return self._frame_seq, None
+
+    def wait_next_mjpeg_part(
+        self, last_seq: int, timeout: float = 2.0
+    ) -> Tuple[int, Optional[bytes]]:
+        with self._cond:
+            if self._frame_seq == last_seq and not self._shutdown:
+                self._cond.wait(timeout=timeout)
+            if self._frame_seq != last_seq and self._latest_mjpeg_part is not None:
+                return self._frame_seq, self._latest_mjpeg_part
             return self._frame_seq, None
 
     def status(self) -> Dict[str, Any]:
@@ -351,53 +368,74 @@ class RTSPMjpegWorker:
                 ).start()
 
                 buf = bytearray()
+                scan_pos = 2
                 stdout = proc.stdout
                 assert stdout is not None
                 stdout_fd = stdout.fileno()
                 last_activity = time.monotonic()
+                last_idle_check = last_activity
                 while True:
-                    with self._cond:
-                        if self._shutdown or not self._configured or self._restart_generation != gen:
-                            break
-                        if (
-                            self._viewers == 0
-                            and (time.monotonic() - self._last_viewer_ts) >= IDLE_STOP_SEC
-                        ):
-                            break
+                    if self._shutdown or not self._configured or self._restart_generation != gen:
+                        break
+                    now_loop = time.monotonic()
+                    if (now_loop - last_idle_check) >= 1.0:
+                        last_idle_check = now_loop
+                        with self._cond:
+                            if (
+                                self._viewers == 0
+                                and (now_loop - self._last_viewer_ts) >= IDLE_STOP_SEC
+                            ):
+                                break
                     ready, _, _ = select.select([stdout_fd], [], [], 1.0)
                     if not ready:
                         if (time.monotonic() - last_activity) >= STREAM_STALL_TIMEOUT_SEC:
                             stalled = True
                             break
                         continue
-                    chunk = os.read(stdout_fd, 65536)
+                    chunk = os.read(stdout_fd, 131072)
                     if not chunk:
                         break
                     last_activity = time.monotonic()
                     buf.extend(chunk)
                     if len(buf) > 4 * 1024 * 1024:
                         buf.clear()
+                        scan_pos = 2
                         continue
                     latest_in_chunk: Optional[bytes] = None
                     while True:
-                        soi = buf.find(b"\xff\xd8")
-                        if soi < 0:
-                            if len(buf) > 1:
-                                del buf[:-1]
+                        if len(buf) < 2:
+                            scan_pos = 2
                             break
-                        if soi > 0:
+                        if buf[0] != 0xFF or buf[1] != 0xD8:
+                            soi = buf.find(b"\xff\xd8")
+                            if soi < 0:
+                                del buf[:-1]
+                                scan_pos = 2
+                                break
                             del buf[:soi]
-                        eoi = buf.find(b"\xff\xd9", 2)
+                            scan_pos = 2
+                        eoi = buf.find(b"\xff\xd9", scan_pos)
                         if eoi < 0:
+                            # Resume scanning near the boundary of what we already checked
+                            scan_pos = max(2, len(buf) - 1)
                             break
                         latest_in_chunk = bytes(buf[: eoi + 2])
                         del buf[: eoi + 2]
+                        scan_pos = 2
                     if latest_in_chunk is not None:
                         now = time.monotonic()
                         got_frame = True
                         backoff = 1.0
+                        mjpeg_part = (
+                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            + str(len(latest_in_chunk)).encode("ascii")
+                            + b"\r\n\r\n"
+                            + latest_in_chunk
+                            + b"\r\n"
+                        )
                         with self._cond:
                             self._latest_frame = latest_in_chunk
+                            self._latest_mjpeg_part = mjpeg_part
                             self._frame_seq += 1
                             self._last_frame_ts = now
                             self._frame_times.append(now)

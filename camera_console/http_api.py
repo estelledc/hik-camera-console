@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 from datetime import datetime
 import errno
+import gzip
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -50,6 +51,12 @@ STATIC_MIME_TYPES: Dict[str, str] = {
     ".svg": "image/svg+xml",
     ".png": "image/png",
 }
+
+_STATIC_CACHE: Dict[Path, Tuple[int, int, bytes, bytes, str]] = {}
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_ROOT_RESOLVED = STATIC_DIR.resolve()
+_INDEX_PATH_RESOLVED = INDEX_PATH.resolve()
+_KEEPALIVE_IDLE_TIMEOUT_SEC = 60.0
 
 
 class AppState:
@@ -128,6 +135,15 @@ class ConsoleServer(ThreadingHTTPServer):
 
 class ConsoleHandler(BaseHTTPRequestHandler):
     server: ConsoleServer
+    protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.settimeout(_KEEPALIVE_IDLE_TIMEOUT_SEC)
+        except OSError:
+            pass
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if args and len(args) >= 2 and str(args[1]).startswith(("4", "5")):
@@ -159,27 +175,92 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
 
+    def _accepts_gzip(self) -> bool:
+        ae = self.headers.get("Accept-Encoding") or ""
+        return "gzip" in ae.lower()
+
     def _send_bytes(
         self,
         body: bytes,
         content_type: str,
         status: int = HTTPStatus.OK,
         extra_headers: Optional[Dict[str, str]] = None,
+        cache_control: str = "no-store",
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self._send_security_headers()
         if extra_headers:
             for key, val in extra_headers.items():
                 self.send_header(key, val)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def _send_json(self, payload: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(body, "application/json; charset=utf-8", status=status)
+        body = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        extra: Optional[Dict[str, str]] = None
+        if len(body) > 1024 and self._accepts_gzip():
+            body = gzip.compress(body, compresslevel=1)
+            extra = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+        self._send_bytes(
+            body,
+            "application/json; charset=utf-8",
+            status=status,
+            extra_headers=extra,
+        )
+
+    def _serve_cached_file(self, target: Path, mime: str) -> None:
+        try:
+            st = target.stat()
+        except OSError as exc:
+            self._send_json(
+                {"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            return
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+        with _STATIC_CACHE_LOCK:
+            cached = _STATIC_CACHE.get(target)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            _, _, raw, gz_body, etag = cached
+        else:
+            try:
+                raw = target.read_bytes()
+            except OSError as exc:
+                self._send_json(
+                    {"ok": False, "error": str(exc)},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                return
+            gz_body = gzip.compress(raw, compresslevel=5) if len(raw) > 512 else b""
+            etag = f'W/"{mtime_ns:x}-{size:x}"'
+            with _STATIC_CACHE_LOCK:
+                _STATIC_CACHE[target] = (mtime_ns, size, raw, gz_body, etag)
+
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if inm == etag:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self._send_security_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        extra: Dict[str, str] = {"ETag": etag}
+        if gz_body and self._accepts_gzip():
+            extra["Content-Encoding"] = "gzip"
+            extra["Vary"] = "Accept-Encoding"
+            self._send_bytes(
+                gz_body, mime, extra_headers=extra, cache_control="no-cache"
+            )
+            return
+        self._send_bytes(raw, mime, extra_headers=extra, cache_control="no-cache")
 
     def _read_json(self) -> Dict[str, Any]:
         length_raw = self.headers.get("Content-Length", "0")
@@ -203,7 +284,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "Forbidden"}, status=HTTPStatus.FORBIDDEN
             )
             return
-        static_root = STATIC_DIR.resolve()
+        static_root = _STATIC_ROOT_RESOLVED
         target = (static_root / rel_path).resolve()
         try:
             target.relative_to(static_root)
@@ -223,7 +304,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND
             )
             return
-        self._send_bytes(target.read_bytes(), mime)
+        self._serve_cached_file(target, mime)
 
     # ------------------------------------------------------------------
     # GET routes
@@ -237,17 +318,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path in ("/", "/index.html"):
-            try:
-                self._send_bytes(INDEX_PATH.read_bytes(), "text/html; charset=utf-8")
-            except OSError as exc:
-                self._send_json(
-                    {"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR
-                )
+            self._serve_cached_file(_INDEX_PATH_RESOLVED, "text/html; charset=utf-8")
             return
 
         if path == "/favicon.ico":
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
@@ -344,6 +421,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 if start < 0 or start > end or start >= file_size:
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                     self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 status = HTTPStatus.PARTIAL_CONTENT
@@ -408,16 +486,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _get_info(self, _qs: Dict[str, list]) -> None:
         app = self.server.app
+        bundle = app.isapi.get_info_bundle()
         self._send_json(
             {
                 "ok": True,
                 "host": app.cfg.host,
                 "http_port": app.cfg.http_port,
                 "rtsp_port": app.cfg.rtsp_port,
-                "device": app.isapi.get_device_info(),
-                "capabilities": app.isapi.get_capabilities(),
-                "ptz": app.isapi.get_ptz_status(),
-                "streams": app.isapi.get_streams(),
+                "device": bundle["device"],
+                "capabilities": bundle["capabilities"],
+                "ptz": bundle["ptz"],
+                "streams": bundle["streams"],
                 "stream_worker": app.worker.status(),
             }
         )
@@ -496,8 +575,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         sid = (qs.get("stream_id", [""])[0] or "").strip() or app.worker.status()["stream_id"]
         if sid not in allowed:
             sid = allowed[0]
-        streams = app.isapi.get_streams()
-        caps = app.isapi.get_stream_capabilities(sid)
+        pool = app.isapi._get_executor()
+        f_streams = pool.submit(app.isapi.get_streams)
+        f_caps = pool.submit(app.isapi.get_stream_capabilities, sid)
+        streams = f_streams.result()
+        caps = f_caps.result()
         current = next((s for s in streams if s["id"] == sid), None)
         self._send_json(
             {
@@ -538,11 +620,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _serve_mjpeg(self) -> None:
         worker = self.server.app.worker
+        self.close_connection = True
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.settimeout(None)
         except OSError:
             pass
-        boundary = b"frame"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, private")
@@ -553,38 +636,32 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         worker.register_viewer()
         last_seq = -1
         try:
-            init_seq, initial = worker.get_latest_frame_with_seq()
-            if initial:
-                self._write_mjpeg_part(boundary, initial)
+            init_seq, initial_part = worker.get_latest_mjpeg_part_with_seq()
+            if initial_part:
+                self.wfile.write(initial_part)
+                self.wfile.flush()
                 last_seq = init_seq
             while not worker.is_shutdown():
-                seq, frame = worker.wait_next_frame(last_seq, timeout=2.5)
-                if frame is None:
+                seq, part = worker.wait_next_mjpeg_part(last_seq, timeout=2.5)
+                if part is None:
                     if worker.is_shutdown() or self._is_client_disconnected():
                         break
                     continue
                 last_seq = seq
-                self._write_mjpeg_part(boundary, frame)
+                self.wfile.write(part)
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
             worker.unregister_viewer()
 
-    def _write_mjpeg_part(self, boundary: bytes, frame: bytes) -> None:
-        header = (
-            b"--"
-            + boundary
-            + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
-            + str(len(frame)).encode("ascii")
-            + b"\r\n\r\n"
-        )
-        self.wfile.write(header)
-        self.wfile.write(frame)
-        self.wfile.write(b"\r\n")
-        self.wfile.flush()
-
     def _serve_audio(self) -> None:
         worker = self.server.app.audio_worker
+        self.close_connection = True
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            pass
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", worker.content_type)
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, private")

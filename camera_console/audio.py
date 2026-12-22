@@ -7,6 +7,8 @@ import hashlib
 import http.client
 import os
 import re
+import select
+import socket
 import struct
 import subprocess
 import threading
@@ -47,13 +49,17 @@ def _sample_to_alaw(sample: int) -> int:
     return aval ^ mask
 
 
+_ALAW_LUT: bytes = bytes(_sample_to_alaw(v << 3) for v in range(-4096, 4096))
+
+
 def pcm16le_to_alaw(pcm_bytes: bytes) -> bytes:
-    """Pure-Python ITU-T G.711 A-law encoder (Python 3.9-3.14+ compatible)."""
+    """Pure-Python ITU-T G.711 A-law encoder using an 8 KB LUT (Python 3.9-3.14+)."""
     usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if usable <= 0:
         return b""
+    lut = _ALAW_LUT
     samples = struct.unpack(f"<{usable // 2}h", pcm_bytes[:usable])
-    return bytes(_sample_to_alaw(s) for s in samples)
+    return bytes(lut[(s >> 3) + 4096] for s in samples)
 
 
 def detect_audio_encoder(ffmpeg_bin: str) -> Tuple[List[str], str]:
@@ -176,6 +182,14 @@ class RTSPAudioWorker:
             "nobuffer",
             "-flags",
             "low_delay",
+            "-avioflags",
+            "direct",
+            "-max_delay",
+            "0",
+            "-analyzeduration",
+            "150000",
+            "-probesize",
+            "65536",
             "-rtsp_transport",
             "tcp",
         ]
@@ -320,6 +334,7 @@ class RTSPAudioWorker:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    bufsize=0,
                 )
                 with self._cond:
                     if self._shutdown or gen != self._restart_generation:
@@ -357,8 +372,6 @@ class RTSPAudioWorker:
                         stalled = True
                         break
                     fd = proc.stdout.fileno()
-                    import select
-
                     readable, _, _ = select.select([fd], [], [], 0.5)
                     if not readable:
                         if proc.poll() is not None:
@@ -626,23 +639,35 @@ class TwoWayAudioSession:
     def _open_chunked_audio_conn(
         self, cfg: AppConfig, uri: str
     ) -> http.client.HTTPConnection:
-        # Step 1: Probe for Digest challenge (fresh direct socket, no proxy)
-        probe = http.client.HTTPConnection(cfg.host, cfg.http_port, timeout=4.0)
+        # Reuse cached Digest challenge from HikISAPI when available to avoid extra RTT
         challenge: Dict[str, str] = {}
-        try:
-            probe.request("PUT", uri, body=b"", headers={"Content-Length": "0"})
-            resp = probe.getresponse()
-            resp.read()
-            auth_hdr = resp.getheader("WWW-Authenticate", "")
-            if resp.status == 401 and auth_hdr:
-                challenge = _parse_digest_challenge(auth_hdr)
-        finally:
+        get_cached = getattr(self._isapi, "get_cached_digest_challenge", None)
+        if callable(get_cached):
+            cached = get_cached()
+            if cached:
+                challenge = cached
+        if not challenge:
+            probe = http.client.HTTPConnection(cfg.host, cfg.http_port, timeout=4.0)
             try:
-                probe.close()
-            except Exception:
-                pass
+                probe.request("PUT", uri, body=b"", headers={"Content-Length": "0"})
+                resp = probe.getresponse()
+                resp.read()
+                auth_hdr = resp.getheader("WWW-Authenticate", "")
+                if resp.status == 401 and auth_hdr:
+                    challenge = _parse_digest_challenge(auth_hdr)
+            finally:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
 
         conn = http.client.HTTPConnection(cfg.host, cfg.http_port, timeout=5.0)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         conn.putrequest("PUT", uri)
         conn.putheader("Content-Type", "application/octet-stream")
         conn.putheader("Transfer-Encoding", "chunked")

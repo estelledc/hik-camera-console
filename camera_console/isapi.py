@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import hashlib
+import http.client
+import os
+import queue
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -46,6 +51,86 @@ from .xml_utils import (
 )
 
 
+_DIGEST_PAIR_RE = re.compile(r'(\w+)=(?:"([^"]*)"|([^\s,]+))')
+_STATUS_STR_RE = re.compile(r"<statusString>([^<]+)</statusString>")
+_SUB_STATUS_RE = re.compile(r"<subStatusCode>([^<]+)</subStatusCode>")
+_POOL_MAX_SIZE = 6
+_POOL_IDLE_TTL_SEC = 25.0
+
+
+def _parse_digest_challenge(header: str) -> Dict[str, str]:
+    params: Dict[str, str] = {}
+    if not header or not header.lower().startswith("digest "):
+        return params
+    rest = header[7:]
+    for match in _DIGEST_PAIR_RE.finditer(rest):
+        key = match.group(1).lower()
+        val = match.group(2) if match.group(2) is not None else match.group(3)
+        params[key] = val
+    return params
+
+
+def _build_digest_header(
+    method: str,
+    uri: str,
+    username: str,
+    password: str,
+    challenge: Dict[str, str],
+    nc_int: int,
+) -> str:
+    realm = challenge.get("realm", "")
+    nonce = challenge.get("nonce", "")
+    opaque = challenge.get("opaque", "")
+    qop_raw = challenge.get("qop", "")
+    qop_opts = [p.strip() for p in qop_raw.split(",") if p.strip()]
+    qop = "auth" if "auth" in qop_opts else ""
+    nc = f"{nc_int:08x}"
+    cnonce = os.urandom(8).hex()
+
+    ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode("utf-8")).hexdigest()
+    ha2 = hashlib.md5(f"{method}:{uri}".encode("utf-8")).hexdigest()
+    if qop:
+        response = hashlib.md5(
+            f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}".encode("utf-8")
+        ).hexdigest()
+    else:
+        response = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+
+    parts = [
+        f'username="{username}"',
+        f'realm="{realm}"',
+        f'nonce="{nonce}"',
+        f'uri="{uri}"',
+        f'response="{response}"',
+    ]
+    if opaque:
+        parts.append(f'opaque="{opaque}"')
+    if qop:
+        parts.append(f"qop={qop}")
+        parts.append(f"nc={nc}")
+        parts.append(f'cnonce="{cnonce}"')
+    return "Digest " + ", ".join(parts)
+
+
+def _extract_http_error_text(raw: bytes, reason: str) -> str:
+    if not raw:
+        return reason
+    raw_txt = raw.decode("utf-8", errors="replace")
+    m_str = _STATUS_STR_RE.search(raw_txt)
+    m_sub = _SUB_STATUS_RE.search(raw_txt)
+    if m_str or m_sub:
+        parts = [
+            p
+            for p in (
+                m_str.group(1) if m_str else "",
+                m_sub.group(1) if m_sub else "",
+            )
+            if p
+        ]
+        return " / ".join(parts)
+    return raw_txt.strip()[:240] or reason
+
+
 class HikISAPI:
     def __init__(self, cfg: AppConfig) -> None:
         self.host = cfg.host
@@ -57,12 +142,45 @@ class HikISAPI:
         self._lock = threading.Lock()
         self._config_gen = 0
         self._tls = threading.local()
+        self._auth_lock = threading.Lock()
+        self._digest_challenge: Optional[Dict[str, str]] = None
+        self._digest_nc: int = 0
+        self._digest_gen: int = -1
+        self._pool: "queue.LifoQueue[Tuple[float, http.client.HTTPConnection]]" = (
+            queue.LifoQueue(maxsize=_POOL_MAX_SIZE)
+        )
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._executor_lock = threading.Lock()
         self._caps_cache: Optional[Dict[str, Any]] = None
         self._caps_ts: float = 0.0
+        self._device_info_cache: Optional[Dict[str, str]] = None
+        self._device_info_ts: float = 0.0
+        self._stream_caps_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._bool_caps_cache: Dict[str, Tuple[float, Tuple[List[str], List[str]]]] = {}
         self._auto_stop_timer: Optional[threading.Timer] = None
         self._timer_lock = threading.Lock()
         self._moving = False
         self._move_gen = 0
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            with self._executor_lock:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(
+                        max_workers=6, thread_name_prefix="isapi-io"
+                    )
+        return self._executor
+
+    def _drain_pool(self) -> None:
+        while True:
+            try:
+                _ts, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def reconfigure(self, cfg: AppConfig) -> None:
         self._cancel_auto_stop()
@@ -76,9 +194,70 @@ class HikISAPI:
             self._config_gen += 1
             self._caps_cache = None
             self._caps_ts = 0.0
+            self._device_info_cache = None
+            self._device_info_ts = 0.0
+            self._stream_caps_cache.clear()
+            self._bool_caps_cache.clear()
+        with self._auth_lock:
+            self._digest_challenge = None
+            self._digest_nc = 0
+            self._digest_gen = -1
+        self._drain_pool()
         with self._timer_lock:
             self._moving = False
             self._move_gen += 1
+
+    def get_cached_digest_challenge(self) -> Optional[Dict[str, str]]:
+        """Return a copy of the cached Digest challenge if fresh for current config."""
+        with self._lock:
+            gen = self._config_gen
+        with self._auth_lock:
+            if self._digest_challenge and self._digest_gen == gen:
+                return dict(self._digest_challenge)
+        return None
+
+    def _acquire_conn(
+        self, host: str, port: int, timeout: float
+    ) -> Tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        while True:
+            try:
+                ts, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            if (now - ts) > _POOL_IDLE_TTL_SEC or conn.sock is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                conn.sock.settimeout(timeout)
+                return conn, True
+            except OSError:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    def _release_conn(
+        self, conn: http.client.HTTPConnection, gen: int, reusable: bool
+    ) -> None:
+        if reusable:
+            with self._lock:
+                same_gen = self._config_gen == gen
+            if same_gen and conn.sock is not None:
+                try:
+                    self._pool.put_nowait((time.monotonic(), conn))
+                    return
+                except queue.Full:
+                    pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     @staticmethod
     def _build_opener(
@@ -112,78 +291,102 @@ class HikISAPI:
         content_type: str = "application/xml; charset=utf-8",
         timeout: float = 4.5,
     ) -> Tuple[int, str, bytes]:
-        headers: Dict[str, str] = {}
-        if body is not None:
-            headers["Content-Type"] = content_type
-
-        def read_http_error(err: urllib.error.HTTPError) -> str:
-            try:
-                raw_txt = err.read().decode("utf-8", errors="replace")
-            except Exception:
-                return str(err.reason)
-            finally:
-                try:
-                    err.close()
-                except Exception:
-                    pass
-            # Extract concise Hikvision XML status fields if present
-            m_str = re.search(r"<statusString>([^<]+)</statusString>", raw_txt)
-            m_sub = re.search(r"<subStatusCode>([^<]+)</subStatusCode>", raw_txt)
-            if m_str or m_sub:
-                parts = [p for p in (m_str.group(1) if m_str else "", m_sub.group(1) if m_sub else "") if p]
-                return " / ".join(parts)
-            return raw_txt.strip()[:240] or str(err.reason)
-
         with self._lock:
             if not self.host or not self.password:
                 raise RuntimeError("尚未配置摄像头连接信息，请先在「设备」面板完成配置")
-            base_url = self.base_url
+            host = self.host
+            port = self.http_port
             username = self.username
             password = self.password
             gen = self._config_gen
 
-        opener = self._get_thread_opener(gen, base_url, username, password)
-        url = f"{base_url}{path}"
+        base_headers: Dict[str, str] = {"Connection": "keep-alive"}
+        if body is not None:
+            base_headers["Content-Type"] = content_type
 
-        def attempt_with(active_opener: urllib.request.OpenerDirector) -> Tuple[int, str, bytes]:
-            req = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with active_opener.open(req, timeout=timeout) as resp:
-                ctype = resp.headers.get("Content-Type", "")
-                return resp.status, ctype, resp.read()
+        def do_once(
+            challenge: Optional[Dict[str, str]], nc_val: int, allow_pool: bool
+        ) -> Tuple[int, str, bytes, str, str]:
+            conn, from_pool = (
+                self._acquire_conn(host, port, timeout)
+                if allow_pool
+                else (http.client.HTTPConnection(host, port, timeout=timeout), False)
+            )
+            reusable = False
+            try:
+                req_headers = dict(base_headers)
+                if challenge:
+                    req_headers["Authorization"] = _build_digest_header(
+                        method, path, username, password, challenge, nc_val
+                    )
+                if conn.sock is None:
+                    conn.connect()
+                    if conn.sock is not None:
+                        try:
+                            conn.sock.setsockopt(
+                                socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+                            )
+                        except OSError:
+                            pass
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                ctype = resp.getheader("Content-Type", "")
+                www_auth = resp.getheader("WWW-Authenticate", "")
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                reusable = (not resp.will_close) and (conn_hdr != "close")
+                return resp.status, ctype, raw, www_auth, resp.reason
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+            ):
+                if from_pool:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return do_once(challenge, nc_val, allow_pool=False)
+                raise
+            finally:
+                self._release_conn(conn, gen, reusable)
+
+        def get_challenge_and_nc() -> Tuple[Optional[Dict[str, str]], int]:
+            with self._auth_lock:
+                if self._digest_challenge and self._digest_gen == gen:
+                    self._digest_nc += 1
+                    return dict(self._digest_challenge), self._digest_nc
+            return None, 1
 
         try:
-            return attempt_with(opener)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-                # Rebuild this thread's digest opener once to handle stale nonce edge cases
-                fresh_opener = self._get_thread_opener(
-                    gen, base_url, username, password, force_new=True
-                )
-                try:
-                    return attempt_with(fresh_opener)
-                except urllib.error.HTTPError as retry_exc:
-                    err_body = read_http_error(retry_exc)
-                    raise RuntimeError(
-                        redact(
-                            f"Camera HTTP {retry_exc.code} on {method} {path}: {err_body}",
-                            password,
-                        )
-                    ) from retry_exc
-                except Exception as retry_exc:
-                    raise RuntimeError(
-                        redact(f"Camera request failed ({path}): {retry_exc}", password)
-                    ) from retry_exc
-            err_body = read_http_error(exc)
+            challenge, nc_val = get_challenge_and_nc()
+            status, ctype, raw, www_auth, reason = do_once(
+                challenge, nc_val, allow_pool=True
+            )
+            if status == 401 and www_auth:
+                new_challenge = _parse_digest_challenge(www_auth)
+                if new_challenge:
+                    with self._auth_lock:
+                        self._digest_challenge = new_challenge
+                        self._digest_nc = 1
+                        self._digest_gen = gen
+                        next_nc = 1
+                    status, ctype, raw, _www2, reason = do_once(
+                        new_challenge, next_nc, allow_pool=True
+                    )
+            if 200 <= status < 300:
+                return status, ctype, raw
+            err_body = _extract_http_error_text(raw, reason)
             raise RuntimeError(
                 redact(
-                    f"Camera HTTP {exc.code} on {method} {path}: {err_body}",
+                    f"Camera HTTP {status} on {method} {path}: {err_body}",
                     password,
                 )
-            ) from exc
+            )
+        except RuntimeError:
+            raise
         except Exception as exc:
             raise RuntimeError(
                 redact(f"Camera request failed ({path}): {exc}", password)
@@ -218,17 +421,33 @@ class HikISAPI:
             lambda txt: set_xml_tag_text(txt, tag, value, after_marker=after_marker),
         )
 
-    def _parse_bool_caps(self, path: str) -> Tuple[List[str], List[str]]:
+    def _parse_bool_caps(
+        self, path: str, force: bool = False
+    ) -> Tuple[List[str], List[str]]:
+        now = time.monotonic()
+        if not force:
+            cached = self._bool_caps_cache.get(path)
+            if cached and (now - cached[0]) < CAPS_CACHE_TTL_SEC:
+                return list(cached[1][0]), list(cached[1][1])
         _, root = self._get_xml(path, timeout=3.5)
-        return parse_bool_caps_xml(root)
+        parsed = parse_bool_caps_xml(root)
+        self._bool_caps_cache[path] = (now, parsed)
+        return list(parsed[0]), list(parsed[1])
 
     # ------------------------------------------------------------------
     # Device & Capabilities
     # ------------------------------------------------------------------
 
-    def get_device_info(self) -> Dict[str, str]:
+    def get_device_info(self, force: bool = False) -> Dict[str, str]:
+        now = time.monotonic()
+        if (
+            not force
+            and self._device_info_cache
+            and (now - self._device_info_ts) < CAPS_CACHE_TTL_SEC
+        ):
+            return dict(self._device_info_cache)
         _, root = self._get_xml("/ISAPI/System/deviceInfo")
-        return {
+        info = {
             "deviceName": xml_tag_text(root, "h:deviceName"),
             "model": xml_tag_text(root, "h:model"),
             "serialNumber": xml_tag_text(root, "h:serialNumber"),
@@ -236,6 +455,23 @@ class HikISAPI:
             "firmwareVersion": xml_tag_text(root, "h:firmwareVersion"),
             "firmwareReleasedDate": xml_tag_text(root, "h:firmwareReleasedDate"),
             "deviceType": xml_tag_text(root, "h:deviceType"),
+        }
+        self._device_info_cache = info
+        self._device_info_ts = now
+        return dict(info)
+
+    def get_info_bundle(self) -> Dict[str, Any]:
+        """Fetch device info, capabilities, PTZ status, and streams in parallel."""
+        pool = self._get_executor()
+        f_dev = pool.submit(self.get_device_info)
+        f_caps = pool.submit(self.get_capabilities)
+        f_ptz = pool.submit(self.get_ptz_status)
+        f_streams = pool.submit(self.get_streams)
+        return {
+            "device": f_dev.result(),
+            "capabilities": f_caps.result(),
+            "ptz": f_ptz.result(),
+            "streams": f_streams.result(),
         }
 
     def get_capabilities(self, force: bool = False) -> Dict[str, Any]:
@@ -331,14 +567,22 @@ class HikISAPI:
         streams.sort(key=lambda s: order.get(s["id"], 99))
         return streams
 
-    def get_stream_capabilities(self, stream_id: str) -> Dict[str, Any]:
+    def get_stream_capabilities(
+        self, stream_id: str, force: bool = False
+    ) -> Dict[str, Any]:
         allowed = allowed_streams_for_channel(self.channel)
         if stream_id not in allowed:
             raise ValueError(f"不支持的码流: {stream_id}")
+        now = time.monotonic()
+        if not force:
+            cached = self._stream_caps_cache.get(stream_id)
+            if cached and (now - cached[0]) < CAPS_CACHE_TTL_SEC:
+                return dict(cached[1])
         _, root = self._get_xml(f"/ISAPI/Streaming/channels/{stream_id}/capabilities")
         caps = parse_stream_capabilities_xml(root)
         caps["stream_id"] = stream_id
-        return caps
+        self._stream_caps_cache[stream_id] = (now, caps)
+        return dict(caps)
 
     def update_stream_video(
         self, stream_id: str, payload: Dict[str, Any]
@@ -954,13 +1198,15 @@ class HikISAPI:
 
     def get_smart_zones(self) -> Dict[str, Any]:
         result: Dict[str, Any] = {"line": None, "field": None, "motion": None}
-        for key, fn in (
-            ("line", self.get_line_detection),
-            ("field", self.get_field_detection),
-            ("motion", self.get_motion_detection),
-        ):
+        pool = self._get_executor()
+        futs = {
+            "line": pool.submit(self.get_line_detection),
+            "field": pool.submit(self.get_field_detection),
+            "motion": pool.submit(self.get_motion_detection),
+        }
+        for key, fut in futs.items():
             try:
-                result[key] = fn()
+                result[key] = fut.result()
             except Exception as exc:
                 result[f"{key}_error"] = redact(str(exc), self.password)
         return result
@@ -1100,28 +1346,152 @@ class HikISAPI:
         sys_status = self.get_system_status()
         if "error" in sys_status and "Camera HTTP" not in str(sys_status["error"]):
             raise RuntimeError(str(sys_status["error"]))
-        tasks: Dict[str, Callable[[], Any]] = {
-            "time": self.get_time_info,
-            "network": self.get_network_interfaces,
-            "image": self.get_image_settings,
-            "overlays": self.get_overlays,
-            "ptz_advanced": self.get_ptz_advanced,
-            "events": self.get_events_overview,
-            "audio": self.get_audio_info,
-            "storage": self.get_storage_info,
+
+        ch = self.channel
+        pool = self._get_executor()
+
+        def _safe_xml(path: str, timeout: float = 3.0) -> Optional[ET.Element]:
+            try:
+                _, root = self._get_xml(path, timeout=timeout)
+                return root
+            except Exception:
+                return None
+
+        def _safe_bool_caps(path: str) -> Tuple[List[str], List[str]]:
+            try:
+                return self._parse_bool_caps(path)
+            except Exception:
+                return [], []
+
+        # Submit all independent ISAPI requests flat into the pool (avoids nested serial chains)
+        f_time = pool.submit(self.get_time_info)
+        f_net = pool.submit(self.get_network_interfaces)
+        f_img = pool.submit(self.get_image_settings)
+        f_ov_main = pool.submit(
+            _safe_xml, f"/ISAPI/System/Video/inputs/channels/{ch}/overlays", 3.0
+        )
+        f_ov_mask = pool.submit(
+            _safe_xml, f"/ISAPI/System/Video/inputs/channels/{ch}/privacyMask", 3.0
+        )
+        f_caps = pool.submit(self.get_capabilities)
+        f_patrols = pool.submit(self.get_patrols)
+        f_park = pool.submit(self.get_parkaction)
+        f_motion = pool.submit(self.get_motion_enabled)
+        f_line = pool.submit(_safe_xml, f"/ISAPI/Smart/LineDetection/{ch}", 3.0)
+        f_field = pool.submit(_safe_xml, f"/ISAPI/Smart/FieldDetection/{ch}", 3.0)
+        f_tamper = pool.submit(
+            _safe_xml, f"/ISAPI/System/Video/inputs/channels/{ch}/tamperDetection", 3.0
+        )
+        f_smart_caps = pool.submit(_safe_bool_caps, "/ISAPI/Smart/capabilities")
+        f_event_caps = pool.submit(_safe_bool_caps, "/ISAPI/Event/capabilities")
+        f_aud_ch = pool.submit(_safe_xml, "/ISAPI/System/Audio/channels", 3.0)
+        f_aud_tw = pool.submit(_safe_xml, "/ISAPI/System/TwoWayAudio/channels", 3.0)
+        f_aud_st = pool.submit(_safe_xml, f"/ISAPI/Streaming/channels/{ch}01", 3.0)
+        f_storage = pool.submit(self.get_storage_info)
+
+        def _get_or(fut: Any, default: Any) -> Any:
+            try:
+                return fut.result()
+            except Exception:
+                return default
+
+        # Assemble overlays
+        overlays: Dict[str, Any] = {}
+        ov_root = _get_or(f_ov_main, None)
+        if ov_root is not None:
+            overlays = {
+                "date_time_enabled": xml_tag_text(ov_root, "h:DateTimeOverlay/h:enabled") == "true",
+                "date_style": xml_tag_text(ov_root, "h:DateTimeOverlay/h:dateStyle"),
+                "time_style": xml_tag_text(ov_root, "h:DateTimeOverlay/h:timeStyle"),
+                "display_week": xml_tag_text(ov_root, "h:DateTimeOverlay/h:displayWeek") == "true",
+                "channel_name_enabled": xml_tag_text(ov_root, "h:channelNameOverlay/h:enabled") == "true",
+            }
+        mask_root = _get_or(f_ov_mask, None)
+        overlays["privacy_mask_enabled"] = (
+            xml_tag_text(mask_root, "h:enabled") == "true" if mask_root is not None else False
+        )
+
+        # Assemble ptz_advanced
+        ptz_adv: Dict[str, Any] = {
+            "max_patrol_num": 8,
+            "max_pattern_num": 0,
+            "max_preset_num": 300,
+            "patrols": _get_or(f_patrols, []),
         }
-        results: Dict[str, Any] = {
+        caps = _get_or(f_caps, None)
+        if isinstance(caps, dict):
+            ptz_adv["max_patrol_num"] = caps["max_patrol_num"]
+            ptz_adv["max_pattern_num"] = caps["max_pattern_num"]
+            ptz_adv["max_preset_num"] = caps["max_preset_num"]
+            ptz_adv["support_3d_pos"] = caps["support_3d_pos"]
+            ptz_adv["support_limits"] = caps["support_limits"]
+        park = _get_or(f_park, {})
+        if park:
+            ptz_adv["parkaction"] = park
+
+        # Assemble events
+        line_root = _get_or(f_line, None)
+        field_root = _get_or(f_field, None)
+        tamper_root = _get_or(f_tamper, None)
+        s_on, s_off = _get_or(f_smart_caps, ([], []))
+        e_on, e_off = _get_or(f_event_caps, ([], []))
+        events: Dict[str, Any] = {
+            "motion_enabled": bool(_get_or(f_motion, False)),
+            "line_enabled": bool(
+                line_root is not None
+                and (
+                    xml_tag_text(line_root, "h:enabled") == "true"
+                    or (line_root.findtext("enabled") or "").strip() == "true"
+                )
+            ),
+            "field_enabled": bool(
+                field_root is not None
+                and (
+                    xml_tag_text(field_root, "h:enabled") == "true"
+                    or (field_root.findtext("enabled") or "").strip() == "true"
+                )
+            ),
+            "tamper_enabled": bool(
+                tamper_root is not None and xml_tag_text(tamper_root, "h:enabled") == "true"
+            ),
+            "smart_supported": s_on,
+            "smart_unsupported": s_off,
+            "event_supported": e_on,
+            "event_unsupported": e_off,
+        }
+
+        # Assemble audio
+        audio: Dict[str, Any] = {}
+        aud_root = _get_or(f_aud_ch, None)
+        if aud_root is not None:
+            audio["audio_enabled"] = xml_tag_text(aud_root, "h:AudioChannel/h:enabled") == "true"
+        tw_root = _get_or(f_aud_tw, None)
+        if tw_root is not None:
+            tw_ch = tw_root.find("h:TwoWayAudioChannel", namespaces=NS)
+            if tw_ch is not None:
+                audio["two_way"] = {
+                    "enabled": xml_tag_text(tw_ch, "h:enabled") == "true",
+                    "codec": xml_tag_text(tw_ch, "h:audioCompressionType"),
+                    "input_type": xml_tag_text(tw_ch, "h:audioInputType"),
+                    "speaker_volume": xml_tag_int(tw_ch, "h:speakerVolume", 0),
+                }
+        st_root = _get_or(f_aud_st, None)
+        if st_root is not None:
+            audio["stream_audio_enabled"] = xml_tag_text(st_root, "h:Audio/h:enabled") == "true"
+            audio["stream_audio_codec"] = xml_tag_text(st_root, "h:Audio/h:audioCompressionType")
+
+        return {
             "system": sys_status,
+            "time": _get_or(f_time, {}),
+            "network": _get_or(f_net, []),
+            "image": _get_or(f_img, {}),
+            "overlays": overlays,
+            "ptz_advanced": ptz_adv,
+            "events": events,
+            "audio": audio,
+            "storage": _get_or(f_storage, {}),
             "forbidden_endpoints": list(FORBIDDEN_ENDPOINTS),
         }
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = {key: pool.submit(fn) for key, fn in tasks.items()}
-            for key, fut in futs.items():
-                try:
-                    results[key] = fut.result()
-                except Exception:
-                    results[key] = [] if key == "network" else {}
-        return results
 
     # ------------------------------------------------------------------
     # Write Helpers (targeted read-back instead of full overview)

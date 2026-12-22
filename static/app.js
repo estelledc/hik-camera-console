@@ -1,5 +1,10 @@
 (() => {
-  const $ = (id) => document.getElementById(id);
+  const _elCache = Object.create(null);
+  const $ = (id) => _elCache[id] || (_elCache[id] = document.getElementById(id));
+  const setText = (el, val) => {
+    const s = String(val);
+    if (el && el.textContent !== s) el.textContent = s;
+  };
 
   const IMAGE_SLIDERS = [
     ["imgBrightness", "imgBrightnessVal", "brightness"],
@@ -93,21 +98,11 @@
     return { left: (cw - w) / 2, top: 0, width: w, height: ch };
   }
 
-  function float32ToAlaw(samples, srcRate) {
-    const dstRate = 8000;
-    const ratio = srcRate / dstRate;
-    const outLen = Math.floor(samples.length / ratio);
-    const out = new Uint8Array(outLen);
+  const ALAW_LUT = (() => {
+    const lut = new Uint8Array(8192);
     const segEnd = [0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff];
-    for (let i = 0; i < outLen; i++) {
-      const start = Math.floor(i * ratio);
-      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-      let sum = 0;
-      for (let j = start; j < end; j++) sum += samples[j];
-      let f = sum / (end - start);
-      if (f > 1) f = 1;
-      if (f < -1) f = -1;
-      let pcm = Math.round(f < 0 ? f * 32768 : f * 32767) >> 3;
+    for (let idx = 0; idx < 8192; idx++) {
+      let pcm = idx - 4096;
       let mask;
       if (pcm >= 0) {
         mask = 0xd5;
@@ -122,16 +117,32 @@
           break;
         }
       }
-      let aval;
       if (seg >= 8) {
-        aval = 0x7f ^ mask;
+        lut[idx] = 0x7f ^ mask;
       } else {
-        aval = seg << 4;
-        if (seg < 2) aval |= (pcm >> 1) & 0x0f;
-        else aval |= (pcm >> seg) & 0x0f;
-        aval ^= mask;
+        let aval = seg << 4;
+        aval |= seg < 2 ? (pcm >> 1) & 0x0f : (pcm >> seg) & 0x0f;
+        lut[idx] = aval ^ mask;
       }
-      out[i] = aval;
+    }
+    return lut;
+  })();
+
+  function float32ToAlaw(samples, srcRate) {
+    const dstRate = 8000;
+    const ratio = srcRate / dstRate;
+    const outLen = Math.floor(samples.length / ratio);
+    const out = new Uint8Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += samples[j];
+      let f = sum / (end - start);
+      if (f > 1) f = 1;
+      else if (f < -1) f = -1;
+      const pcm = Math.round(f < 0 ? f * 32768 : f * 32767);
+      out[i] = ALAW_LUT[(pcm >> 3) + 4096];
     }
     return out;
   }
@@ -256,11 +267,13 @@
   function applyPtzUI(ptz) {
     if (!ptz) return;
     state.ptz = ptz;
-    const poseTxt = `P: ${ptz.azimuth_deg.toFixed(1)}°  T: ${ptz.elevation_deg.toFixed(1)}°  Z: ${ptz.zoom_x.toFixed(1)}×`;
-    $("hudPose").textContent = poseTxt;
-    $("infoPose").textContent = `${ptz.azimuth_deg.toFixed(1)}° / ${ptz.elevation_deg.toFixed(1)}° / ${ptz.zoom_x.toFixed(1)}×`;
-    $("zoomReadout").textContent = `${ptz.zoom_x.toFixed(1)}×`;
-    $("metaMove").textContent = ptz.moving ? "转动中" : "静止";
+    const az = ptz.azimuth_deg.toFixed(1);
+    const el = ptz.elevation_deg.toFixed(1);
+    const zm = ptz.zoom_x.toFixed(1);
+    setText($("hudPose"), `P: ${az}°  T: ${el}°  Z: ${zm}×`);
+    setText($("infoPose"), `${az}° / ${el}° / ${zm}×`);
+    setText($("zoomReadout"), `${zm}×`);
+    setText($("metaMove"), ptz.moving ? "转动中" : "静止");
   }
 
   function applyWorkerUI(w, ptzError = "", configured = true) {
@@ -269,61 +282,66 @@
     const txt = $("statusText");
     const overlay = $("streamOverlay");
     const scanBtn = $("overlayScanBtn");
-    pill.className = "status-pill";
-    scanBtn.classList.add("hidden");
+    let pillClass = "status-pill";
+    let showScan = false;
+    let showOverlay = false;
     if (!configured || w.state === "unconfigured") {
-      pill.classList.add("warn");
-      txt.textContent = "待配置";
-      $("overlayTitle").textContent = "尚未配置摄像头连接信息";
-      $("overlayDetail").textContent = "请在右侧「设备」面板扫描局域网并输入密码保存";
-      scanBtn.classList.remove("hidden");
-      overlay.classList.remove("hidden");
+      pillClass = "status-pill warn";
+      setText(txt, "待配置");
+      setText($("overlayTitle"), "尚未配置摄像头连接信息");
+      setText($("overlayDetail"), "请在右侧「设备」面板扫描局域网并输入密码保存");
+      showScan = true;
+      showOverlay = true;
     } else if (w.state === "streaming") {
-      pill.classList.add(ptzError ? "warn" : "live");
-      txt.textContent = ptzError ? `画面在线 (控制异常)` : `实时 ${w.fps.toFixed(1)} FPS`;
-      overlay.classList.add("hidden");
+      pillClass = ptzError ? "status-pill warn" : "status-pill live";
+      setText(txt, ptzError ? `画面在线 (控制异常)` : `实时 ${w.fps.toFixed(1)} FPS`);
+      showOverlay = false;
       if (!document.hidden && w.viewers === 0 && Date.now() - state.lastAutoReconnect > 5000) {
         state.lastAutoReconnect = Date.now();
         refreshMjpegImg();
       }
     } else if (w.state === "connecting" || w.state === "reconnecting") {
-      pill.classList.add(ptzError ? "err" : "warn");
-      txt.textContent = ptzError ? "设备不可达" : (w.state === "reconnecting" ? "正在重连" : "连接中");
-      $("overlayTitle").textContent = w.state === "reconnecting"
+      pillClass = ptzError ? "status-pill err" : "status-pill warn";
+      setText(txt, ptzError ? "设备不可达" : (w.state === "reconnecting" ? "正在重连" : "连接中"));
+      setText($("overlayTitle"), w.state === "reconnecting"
         ? "视频流断开，正在自动重连..."
-        : "正在拉取 RTSP 实时画面...";
-      $("overlayDetail").textContent = w.error || ptzError || "建立连接通常需要 2–4 秒";
-      if (ptzError) scanBtn.classList.remove("hidden");
-      overlay.classList.remove("hidden");
+        : "正在拉取 RTSP 实时画面...");
+      setText($("overlayDetail"), w.error || ptzError || "建立连接通常需要 2–4 秒");
+      showScan = !!ptzError;
+      showOverlay = true;
     } else {
       if (ptzError) {
-        pill.classList.add("err");
-        txt.textContent = "设备不可达";
-        $("overlayTitle").textContent = "摄像头离线或 IP 已变化";
-        $("overlayDetail").textContent = `${ptzError}（可前往「设备」面板扫描局域网）`;
-        scanBtn.classList.remove("hidden");
+        pillClass = "status-pill err";
+        setText(txt, "设备不可达");
+        setText($("overlayTitle"), "摄像头离线或 IP 已变化");
+        setText($("overlayDetail"), `${ptzError}（可前往「设备」面板扫描局域网）`);
+        showScan = true;
       } else {
-        txt.textContent = w.state === "idle" ? "待机" : "异常";
+        setText(txt, w.state === "idle" ? "待机" : "异常");
         if (w.state === "idle") {
-          $("overlayTitle").textContent = "视频流已待机，正在自动重连...";
-          $("overlayDetail").textContent = "若画面未自动恢复，请点击右上角「重连」";
+          setText($("overlayTitle"), "视频流已待机，正在自动重连...");
+          setText($("overlayDetail"), "若画面未自动恢复，请点击右上角「重连」");
           if (!document.hidden && Date.now() - state.lastAutoReconnect > 5000) {
             state.lastAutoReconnect = Date.now();
             refreshMjpegImg();
           }
         } else {
-          $("overlayTitle").textContent = "视频流异常";
-          $("overlayDetail").textContent = w.error || "请点击右上角「重连」";
+          setText($("overlayTitle"), "视频流异常");
+          setText($("overlayDetail"), w.error || "请点击右上角「重连」");
         }
       }
-      overlay.classList.remove("hidden");
+      showOverlay = true;
     }
-    $("hudFps").textContent = `${w.fps.toFixed(1)} FPS`;
+    if (pill.className !== pillClass) pill.className = pillClass;
+    scanBtn.classList.toggle("hidden", !showScan);
+    overlay.classList.toggle("hidden", !showOverlay);
+    const fpsStr = w.fps.toFixed(1);
+    setText($("hudFps"), `${fpsStr} FPS`);
     const liveStreamInfo = state.streamsById && state.streamsById[w.stream_id];
-    $("metaStream").textContent = (liveStreamInfo && liveStreamInfo.label) || w.stream_label || w.stream_id;
-    $("metaFps").textContent = `${w.fps.toFixed(1)} fps`;
-    $("metaAge").textContent = w.last_frame_age_ms != null ? `${w.last_frame_age_ms} ms` : "--";
-    $("metaViewers").textContent = String(w.viewers);
+    setText($("metaStream"), (liveStreamInfo && liveStreamInfo.label) || w.stream_label || w.stream_id);
+    setText($("metaFps"), `${fpsStr} fps`);
+    setText($("metaAge"), w.last_frame_age_ms != null ? `${w.last_frame_age_ms} ms` : "--");
+    setText($("metaViewers"), String(w.viewers));
     const sel = $("streamSelect");
     if (sel.value !== w.stream_id && [...sel.options].some((o) => o.value === w.stream_id)) {
       sel.value = w.stream_id;
@@ -491,7 +509,7 @@
       if (wasServerDown && state.configured) {
         refreshMjpegImg();
       }
-      $("hudTime").textContent = data.server_time || "--:--:--";
+      setText($("hudTime"), data.server_time || "--:--:--");
     } catch (_) {
       state.serverOnline = false;
       state.cameraOnline = false;
@@ -1224,16 +1242,31 @@
       state.talkQueue = [];
       state.talking = true;
       const chunkSamples = Math.max(800, Math.round(ctx.sampleRate * 0.2));
+      let buf = new Float32Array(chunkSamples * 2);
+      let bufLen = 0;
       proc.onaudioprocess = (ev) => {
         if (!state.talking) return;
         const input = ev.inputBuffer.getChannelData(0);
-        for (let i = 0; i < input.length; i++) state.talkSampleBuf.push(input[i]);
-        while (state.talkSampleBuf.length >= chunkSamples) {
-          const slice = state.talkSampleBuf.splice(0, chunkSamples);
+        if (bufLen + input.length > buf.length) {
+          const grown = new Float32Array((bufLen + input.length) * 2);
+          grown.set(buf.subarray(0, bufLen));
+          buf = grown;
+        }
+        buf.set(input, bufLen);
+        bufLen += input.length;
+        let offset = 0;
+        while (bufLen - offset >= chunkSamples) {
+          const slice = buf.subarray(offset, offset + chunkSamples);
           const alaw = float32ToAlaw(slice, ctx.sampleRate);
           if (state.talkQueue.length > 10) state.talkQueue.shift();
           state.talkQueue.push(alaw);
           flushTalkQueue();
+          offset += chunkSamples;
+        }
+        if (offset > 0) {
+          const rem = bufLen - offset;
+          if (rem > 0) buf.copyWithin(0, offset, bufLen);
+          bufLen = rem;
         }
       };
       src.connect(proc);
@@ -1306,6 +1339,15 @@
     return el;
   }
 
+  let _zoneRafId = 0;
+  function scheduleZoneRender() {
+    if (_zoneRafId) return;
+    _zoneRafId = requestAnimationFrame(() => {
+      _zoneRafId = 0;
+      renderZoneOverlay();
+    });
+  }
+
   function renderZoneOverlay() {
     const svg = $("zoneLayer");
     if (!svg) return;
@@ -1318,6 +1360,7 @@
     const v = getRenderedVideoRect(r);
     if (v.width <= 0 || v.height <= 0) return;
 
+    const frag = document.createDocumentFragment();
     const toPx = (pt) => ({
       x: v.left + (pt.x / 1000) * v.width,
       y: v.top + (pt.y / 1000) * v.height,
@@ -1339,7 +1382,7 @@
         for (let ci = 0; ci < cols; ci++) {
           const active = !!(mot[ri] && mot[ri][ci]);
           if (!active && !(state.zoneDrawMode && mode === "motion")) continue;
-          svg.appendChild(svgEl("rect", {
+          frag.appendChild(svgEl("rect", {
             x: v.left + ci * cw,
             y: v.top + ri * ch,
             width: cw,
@@ -1363,7 +1406,7 @@
         const q = toPx(p);
         return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
       }).join(" ");
-      svg.appendChild(svgEl("polygon", {
+      frag.appendChild(svgEl("polygon", {
         points: polyStr,
         fill: reg.enabled || isDraft ? "rgba(245,158,11,0.18)" : "rgba(148,163,184,0.1)",
         stroke: activeColor,
@@ -1372,14 +1415,14 @@
       const p0 = toPx(pts[0]);
       const lbl = svgEl("text", { x: p0.x + 5, y: p0.y + 14, fill: activeColor, "font-size": 12, "font-weight": 600 });
       lbl.textContent = `F#${reg.id}`;
-      svg.appendChild(lbl);
+      frag.appendChild(lbl);
     });
     if (state.zoneDrawMode && mode === "field" && state.zoneDraftField && state.zoneDraftField.length === 4) {
       const polyStr = state.zoneDraftField.map((p) => {
         const q = toPx(p);
         return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
       }).join(" ");
-      svg.appendChild(svgEl("polygon", {
+      frag.appendChild(svgEl("polygon", {
         points: polyStr,
         fill: "rgba(245,158,11,0.22)",
         stroke: "#fbbf24",
@@ -1396,16 +1439,16 @@
       const p1 = toPx(pts[0]);
       const p2 = toPx(pts[1]);
       const color = it.id === slot && mode === "line" ? "#38bdf8" : "#60a5fa";
-      svg.appendChild(svgEl("line", {
+      frag.appendChild(svgEl("line", {
         x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
         stroke: color,
         "stroke-width": it.id === slot && mode === "line" ? 3 : 2,
       }));
       [p1, p2].forEach((p, idx) => {
-        svg.appendChild(svgEl("circle", { cx: p.x, cy: p.y, r: 4, fill: color }));
+        frag.appendChild(svgEl("circle", { cx: p.x, cy: p.y, r: 4, fill: color }));
         const t = svgEl("text", { x: p.x + 6, y: p.y - 6, fill: color, "font-size": 11, "font-weight": 600 });
         t.textContent = idx === 0 ? `L#${it.id} A` : "B";
-        svg.appendChild(t);
+        frag.appendChild(t);
       });
     });
 
@@ -1413,17 +1456,17 @@
     if (state.zoneDrawMode && state.zoneClickPts.length) {
       state.zoneClickPts.forEach((p, idx) => {
         const q = toPx(p);
-        svg.appendChild(svgEl("circle", { cx: q.x, cy: q.y, r: 5, fill: "#fbbf24", stroke: "#000", "stroke-width": 1 }));
+        frag.appendChild(svgEl("circle", { cx: q.x, cy: q.y, r: 5, fill: "#fbbf24", stroke: "#000", "stroke-width": 1 }));
         const t = svgEl("text", { x: q.x + 7, y: q.y - 6, fill: "#fbbf24", "font-size": 11 });
         t.textContent = String(idx + 1);
-        svg.appendChild(t);
+        frag.appendChild(t);
       });
       if (state.zoneClickPts.length >= 2) {
         const ptsStr = state.zoneClickPts.map((p) => {
           const q = toPx(p);
           return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
         }).join(" ");
-        svg.appendChild(svgEl("polyline", {
+        frag.appendChild(svgEl("polyline", {
           points: ptsStr,
           fill: "none",
           stroke: "#fbbf24",
@@ -1432,6 +1475,7 @@
         }));
       }
     }
+    svg.appendChild(frag);
   }
 
   function enterZoneDrawMode() {
@@ -1651,15 +1695,16 @@
     const layer = $("box3dLayer");
     const rectEl = $("box3dRect");
     let startPt = null;
+    let dragRect = null;
 
     layer.addEventListener("pointerdown", (e) => {
       if (!state.box3dMode) return;
       e.preventDefault();
       layer.setPointerCapture?.(e.pointerId);
-      const r = layer.getBoundingClientRect();
+      dragRect = layer.getBoundingClientRect();
       startPt = {
-        x: Math.max(0, Math.min(r.width, e.clientX - r.left)),
-        y: Math.max(0, Math.min(r.height, e.clientY - r.top)),
+        x: Math.max(0, Math.min(dragRect.width, e.clientX - dragRect.left)),
+        y: Math.max(0, Math.min(dragRect.height, e.clientY - dragRect.top)),
       };
       rectEl.style.left = `${startPt.x}px`;
       rectEl.style.top = `${startPt.y}px`;
@@ -1668,10 +1713,9 @@
       rectEl.style.display = "block";
     });
     layer.addEventListener("pointermove", (e) => {
-      if (!startPt) return;
-      const r = layer.getBoundingClientRect();
-      const cx = Math.max(0, Math.min(r.width, e.clientX - r.left));
-      const cy = Math.max(0, Math.min(r.height, e.clientY - r.top));
+      if (!startPt || !dragRect) return;
+      const cx = Math.max(0, Math.min(dragRect.width, e.clientX - dragRect.left));
+      const cy = Math.max(0, Math.min(dragRect.height, e.clientY - dragRect.top));
       const left = Math.min(startPt.x, cx);
       const top = Math.min(startPt.y, cy);
       rectEl.style.left = `${left}px`;
@@ -1682,9 +1726,10 @@
     const finishDrag = async (e) => {
       if (!startPt) return;
       const s = startPt;
+      const r = dragRect || layer.getBoundingClientRect();
       startPt = null;
+      dragRect = null;
       rectEl.style.display = "none";
-      const r = layer.getBoundingClientRect();
       const v = getRenderedVideoRect(r);
       if (v.width <= 0 || v.height <= 0) return;
       const ex = Math.max(0, Math.min(r.width, e.clientX - r.left));
@@ -1918,8 +1963,9 @@
       }
       const r = Math.max(0, Math.min(17, Math.floor((pt.y / 1000) * 18)));
       const c = Math.max(0, Math.min(21, Math.floor((pt.x / 1000) * 22)));
+      if (state.zoneDraftMotion[r][c] === forceVal) return;
       state.zoneDraftMotion[r][c] = forceVal;
-      renderZoneOverlay();
+      scheduleZoneRender();
     }
 
     svg.addEventListener("pointerdown", (e) => {
@@ -1948,7 +1994,7 @@
         toggleCell(pt, paintVal);
       } else if (mode === "line") {
         state.zoneDraftLine = [dragStart, pt];
-        renderZoneOverlay();
+        scheduleZoneRender();
       } else if (mode === "field") {
         const dist = Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y);
         if (dist > 25) {
@@ -1962,7 +2008,7 @@
             { x: x2, y: y2 },
             { x: x1, y: y2 },
           ];
-          renderZoneOverlay();
+          scheduleZoneRender();
         }
       }
     });
@@ -2678,13 +2724,16 @@
     }
   }));
 
-  // Initial load
+  // Initial load: avoid duplicate /api/status on first paint when loadInfo already fetches PTZ/worker
   loadConfig().then(() => {
     if (state.configured) {
-      loadInfo({ silent: true });
-      loadPresets({ silent: true });
-      loadStreamVideo({ silent: true });
+      Promise.allSettled([
+        loadInfo({ silent: true }),
+        loadPresets({ silent: true }),
+        loadStreamVideo({ silent: true }),
+      ]).finally(() => schedulePoll(1500));
+    } else {
+      pollStatus();
     }
-    pollStatus();
   });
 })();

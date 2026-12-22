@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -303,10 +304,20 @@ def find_ffmpeg() -> str:
     )
 
 
+_RTSP_TIMEOUT_CACHE: Dict[Tuple[str, int], Tuple[str, ...]] = {}
+_RTSP_TIMEOUT_CACHE_LOCK = threading.Lock()
+
+
 def detect_ffmpeg_rtsp_timeout_args(
     ffmpeg_bin: str, timeout_us: int = RTSP_IO_TIMEOUT_US
 ) -> Tuple[str, ...]:
     """Detect the RTSP socket I/O timeout flag supported by this ffmpeg binary."""
+    cache_key = (ffmpeg_bin, timeout_us)
+    with _RTSP_TIMEOUT_CACHE_LOCK:
+        cached = _RTSP_TIMEOUT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    result: Tuple[str, ...] = ()
     try:
         out = subprocess.check_output(
             [ffmpeg_bin, "-hide_banner", "-h", "demuxer=rtsp"],
@@ -314,12 +325,16 @@ def detect_ffmpeg_rtsp_timeout_args(
             stderr=subprocess.STDOUT,
             timeout=3.0,
         )
+        for line in out.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("-timeout") and "socket" in stripped.lower():
+                result = ("-timeout", str(timeout_us))
+                break
+            if stripped.startswith("-stimeout"):
+                result = ("-stimeout", str(timeout_us))
+                break
     except Exception:
-        return ()
-    for line in out.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("-timeout") and "socket" in stripped.lower():
-            return ("-timeout", str(timeout_us))
-        if stripped.startswith("-stimeout"):
-            return ("-stimeout", str(timeout_us))
-    return ()
+        result = ()
+    with _RTSP_TIMEOUT_CACHE_LOCK:
+        _RTSP_TIMEOUT_CACHE[cache_key] = result
+    return result
